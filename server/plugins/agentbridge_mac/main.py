@@ -349,28 +349,43 @@ class Main(star.Star):
             return '这轮已停止，不会自动重发。可用 /agent status 查询，或 /agent new 开新会话。' + suffix
         return '这条消息没有完成。可用 /agent status 查看原因。' + suffix
 
-    @staticmethod
-    def _approval_card_delivery(db, row, data):
-        task = data.get('approval_card_task')
+    @classmethod
+    def _task_notice_delivery(cls, db, row, data):
+        task = data.get('computer_task_notice', data.get('approval_card_task'))
         if (not AGENT_TASKS or data.get('state') != 'done' or not isinstance(task, dict)
-                or task.get('tool') not in ('computer_trash_file', 'computer_trash_files')
+                or task.get('tool') not in ('computer_trash_file', 'computer_trash_files', 'computer_run_project',
+                                            'computer_open_project', 'computer_resize_image', 'computer_edit_image')
                 or not isinstance(task.get('task_id'), str) or not re.fullmatch('[a-f0-9]{32}', task['task_id'])
                 or (row['message_id'] and row['message_id'] != data.get('message_id'))):
             return None
         rows = db.execute("SELECT payload,state FROM agent_task_outbox WHERE sender=? AND channel=? AND "
-                          "json_extract(payload,'$.task')=? AND json_extract(payload,'$.kind')='approval' LIMIT 2",
+                          "json_extract(payload,'$.task')=? AND json_extract(payload,'$.kind') IN ('approval','terminal') LIMIT 5",
                           (row['sender'], row['channel'], task['task_id'])).fetchall()
-        if len(rows) == 1:
-            card = json.loads(rows[0]['payload'])
-            if (card.get('sender') == row['sender'] and card.get('channel') == row['channel']
-                    and card.get('conversation') == data.get('session_id') and card.get('project') == data.get('project')
-                    and card['body'].get('tool') == task['tool'] and card['body'].get('state') == 'pending'):
-                if rows[0]['state'] == 'api_returned':
-                    return 'covered_by_approval'
-                if rows[0]['state'] == 'unknown':
-                    return 'card_unconfirmed'
+        matched = {}
+        for notice in rows:
+            event = json.loads(notice['payload'])
+            if (event.get('sender') != row['sender'] or event.get('channel') != row['channel']
+                    or event.get('conversation') != data.get('session_id') or event.get('project') != data.get('project')):
+                continue
+            kind, body = event['kind'], event['body']
+            if kind == 'approval' and (body.get('tool') != task['tool'] or body.get('state') != 'pending'):
+                continue
+            if kind == 'terminal' and body.get('state') not in ('verified', 'process-ended', 'denied', 'cancelled', 'uncertain', 'failed'):
+                continue
+            delivery_state = notice['state']
+            if delivery_state == 'coalesced' and kind == 'terminal':
+                key = cls._task_terminal_key(event)
+                shared = db.execute('SELECT state FROM agent_outbox WHERE sender=? AND channel=? AND delivery=?',
+                                    (row['sender'], row['channel'], key)).fetchone() if key else None
+                delivery_state = shared['state'] if shared else delivery_state
+            matched.setdefault(kind, []).append(delivery_state)
+        for kind in ('terminal', 'approval'):
+            if matched.get(kind) == ['api_returned']:
+                return 'covered_by_' + kind
+        if any('unknown' in states for states in matched.values()):
+            return 'notice_unconfirmed'
         created = (data.get('evidence') or {}).get('created')
-        return 'wait_for_card' if type(created) in (int, float) and 0 <= time.time() - created < 12 else 'card_unconfirmed'
+        return 'wait_for_notice' if type(created) in (int, float) and 0 <= time.time() - created < 12 else 'notice_unconfirmed'
 
     async def _agent_tick(self):
         with self._agent_db() as db:
@@ -399,17 +414,21 @@ class Main(star.Star):
             key = (row['sender'], row['channel'], row['delivery'])
             with self._agent_db() as db:
                 try:
-                    card_delivery = self._approval_card_delivery(db, row, data)
+                    notice_delivery = self._task_notice_delivery(db, row, data)
                 except (sqlite3.Error, ValueError, KeyError, TypeError, AttributeError):
-                    card_delivery = None
-                if card_delivery == 'wait_for_card':
+                    notice_delivery = None
+                if notice_delivery == 'wait_for_notice':
                     continue
-                if card_delivery == 'covered_by_approval':
-                    db.execute("UPDATE agent_outbox SET state='covered_by_approval',message_id=? "
-                               "WHERE sender=? AND channel=? AND delivery=? AND state='watch'", (data['message_id'], *key))
+                if notice_delivery in ('covered_by_approval', 'covered_by_terminal'):
+                    db.execute("UPDATE agent_outbox SET state=?,message_id=? WHERE sender=? AND channel=? AND delivery=? AND state='watch'",
+                               (notice_delivery, data['message_id'], *key))
                     continue
-                if card_delivery == 'card_unconfirmed':
-                    text = '操作已登记，但还不能确认审批卡是否送达。请先发「/agent approvals」查看，不要重复提交。'
+                if notice_delivery == 'notice_unconfirmed':
+                    task = data.get('computer_task_notice', data.get('approval_card_task'))
+                    if task['tool'] in ('computer_trash_file', 'computer_trash_files'):
+                        text = '操作已登记，但还不能确认审批卡是否送达。请先发「/agent approvals」查看，不要重复提交。'
+                    else:
+                        text = '操作已登记，但还不能确认通知是否送达。请查询原任务，不要重复提交。\n/agent tasks ' + task['task_id']
                 claim = db.execute("UPDATE agent_outbox SET state='sending',message_id=? "
                                    "WHERE sender=? AND channel=? AND delivery=? AND state='watch'", (data['message_id'], *key))
                 if claim.rowcount != 1:
@@ -448,6 +467,36 @@ class Main(star.Star):
         # Keep invisible controls from making a filename look like another line.
         return path if path.isprintable() and path == path.strip() else ascii(path)
 
+    @staticmethod
+    def _task_terminal_key(event):
+        body = event['body']
+        result = body.get('result') or {}
+        if body.get('state') == 'cancelled':
+            outcome = 'cancelled'
+        elif body.get('state') == 'denied' and result.get('reason') == 'user_denied' and result.get('evidence') == 'tool_body_not_entered':
+            outcome = 'user_denied_before_execution'
+        else:
+            return None
+        identity = [event.get(field) for field in ('conversation', 'project', 'task')]
+        if not all(isinstance(value, str) and value for value in identity) or not re.fullmatch('[a-f0-9]{32}', identity[-1]):
+            return None
+        # Sender and channel are additional columns of the outbox primary key.
+        return 'terminal-' + _fingerprint([*identity, outcome])
+
+    @staticmethod
+    def _claim_terminal(db, key):
+        return db.execute("INSERT OR IGNORE INTO agent_outbox VALUES (?,?,?,NULL,'sending',?)", (*key, time.time())).rowcount == 1
+
+    @classmethod
+    def _denial_notice_key(cls, result, sender, channel, approval_id):
+        subject = result.get('subject') or {}
+        if (result.get('approval_id') != approval_id or result.get('state') != 'denied' or result.get('reason') != 'user_denied'
+                or result.get('ok') is not True or subject.get('sender') != sender or subject.get('channel') != channel
+                or result.get('tool') not in ('computer_run_project', 'computer_trash_file', 'computer_trash_files')):
+            return None
+        return cls._task_terminal_key(dict(task=subject.get('attempt'), conversation=subject.get('conversation'),
+            project=subject.get('project'), body=dict(state='denied', result=dict(reason='user_denied', evidence='tool_body_not_entered'))))
+
     @classmethod
     def _task_event_text(cls, event, details=False):
         body = event['body']
@@ -455,6 +504,13 @@ class Main(star.Star):
         prefix = f"后台任务 {event['task']} @{event['project']}，原会话 {origin}。\n"
         if event['kind'] == 'approval':
             arguments = body['arguments']
+            if not details and body['tool'] == 'computer_run_project':
+                return ('运行 PyCharm：' + cls._trash_display_path(arguments['project']) + ' / '
+                        + cls._trash_display_path(arguments['configuration']) + '。\n回复「同意」或「拒绝」，审批签发后四分钟失效。'
+                        + '\n长期允许不是沙箱：后续代码以 Mac 账号权限运行，可写文件、联网；修改代码不会撤销授权，'
+                          '配置或解释器变化需重新确认。确需授权请回复「以后允许此配置运行」。'
+                        + '\n取消或查看详情，请单独发送对应一行：\n/agent task-cancel ' + event['task']
+                        + '\n/agent approvals ' + body['approval_id'])
             if not details and body['tool'] in ('computer_trash_file', 'computer_trash_files'):
                 paths = ([arguments['path']] if body['tool'] == 'computer_trash_file'
                          else json.loads(arguments['paths']))
@@ -494,9 +550,7 @@ class Main(star.Star):
                     + '\n拒绝请单独发送下一行：\n/agent deny ' + body['approval_id'])
         state = body.get('state', 'uncertain')
         if event['kind'] == 'cancel-request' and state == 'running':
-            return (prefix + '取消请求已受理，尚未确认受控执行器停止，不代表取消完成。'
-                    + '\n请等待终态通知，或查询：/agent tasks ' + event['task']
-                    + '\n取消不会撤销已发生的副作用。')
+            return '取消请求已受理，尚未确认停止。\n查询：/agent tasks ' + event['task']
         descriptions = {'verified': '已完成并有检查证据', 'process-ended': '执行进程已结束，尚不等于目标已验证',
                         'denied': '工具未获授权，未进入实际动作', 'cancelled': '执行器已停止，不撤销已发生的副作用',
                         'uncertain': '结果未知，不会自动重跑，执行通道已隔离', 'failed': '执行前检查未通过',
@@ -504,6 +558,10 @@ class Main(star.Star):
                         'awaiting_confirmation': '等待微信确认，尚未启动任何执行工具',
                         'running': '执行器运行中，可能仍在等待审批，不代表动作体已进入'}
         result = body.get('result') or {}
+        if state == 'cancelled' and result.get('evidence') == 'cancelled_before_execution':
+            return (prefix if details else '') + '已取消，未启动执行。'
+        if state == 'denied' and result.get('reason') == 'user_denied' and result.get('evidence') == 'tool_body_not_entered':
+            return (prefix if details else '') + '用户主动拒绝，本次操作未执行。'
         if result.get('evidence') == 'application_open_request_only':
             return '已向 PyCharm 请求打开项目“' + result.get('project', '') + '”，尚未运行项目。'
         if result.get('evidence') == 'pycharm_exact_run_menu_requested':
@@ -598,7 +656,12 @@ class Main(star.Star):
         status, result = await self._control(event, {'op': 'agent.computer.allow' if remember else 'agent.approve' if allow else 'agent.deny',
             'approval_id': approval['approval_id'], 'delivery_id': delivery})
         if status == 200 and result.get('ok') is True:
-            if approval.get('tool') in ('computer_trash_file', 'computer_trash_files'):
+            terminal = self._denial_notice_key(result, sender, channel, approval['approval_id']) if not allow else None
+            if terminal:
+                await self._agent_local(event, '已拒绝，本次操作未执行。', terminal=terminal)
+            elif remember and result.get('state') == 'approved':
+                await self._agent_local(event, '已记录此配置的长期运行授权。可发「查看电脑运行授权」核对；本次运行结果另行通知。')
+            elif approval.get('tool') in ('computer_trash_file', 'computer_trash_files'):
                 await self._agent_local(event, '确认已收到，结果以完成通知为准。' if allow else '已拒绝，本次操作未执行。')
             else:
                 await self._agent_local(event, '已同意本次操作，等待执行结果。' if allow else '已拒绝本次操作。')
@@ -638,6 +701,9 @@ class Main(star.Star):
         for row in pending:
             if not self._agent_allowed(row['sender'], row['channel']):
                 continue
+            event = json.loads(row['payload'])
+            terminal = self._task_terminal_key(event) if event['kind'] == 'terminal' else None
+            key = (row['sender'], row['channel'], terminal)
             with self._agent_db() as db:
                 db.execute("INSERT OR IGNORE INTO agent_confirmation_context VALUES (?,?,0,'','')", (row['sender'], row['channel']))
                 epoch = db.execute('SELECT epoch FROM agent_confirmation_context WHERE sender=? AND channel=?',
@@ -645,39 +711,58 @@ class Main(star.Star):
                 claim = db.execute("UPDATE agent_task_outbox SET state='sending' WHERE id=? AND state='pending'", (row['id'],))
                 if claim.rowcount != 1:
                     continue
+                if event['kind'] == 'approval':
+                    expires = event['body'].get('expires')
+                    closed = db.execute("SELECT 1 FROM agent_task_outbox WHERE sender=? AND channel=? "
+                                        "AND json_extract(payload,'$.task')=? AND json_extract(payload,'$.conversation')=? "
+                                        "AND json_extract(payload,'$.project')=? AND json_extract(payload,'$.kind')='terminal' LIMIT 1",
+                                        (*key[:2], event['task'], event['conversation'], event['project'])).fetchone()
+                    if closed or type(expires) in (int, float) and expires <= time.time():
+                        db.execute("UPDATE agent_task_outbox SET state='obsolete' WHERE id=?", (row['id'],))
+                        continue
+                if terminal and not self._claim_terminal(db, key):
+                    db.execute("UPDATE agent_task_outbox SET state='coalesced' WHERE id=?", (row['id'],))
+                    continue
             state = 'unknown'
             try:
                 if self._agent_allowed(row['sender'], row['channel']):
-                    returned = await asyncio.wait_for(self._send_notification(row['channel'], self._task_event_text(json.loads(row['payload']))), timeout=15)
+                    returned = await asyncio.wait_for(self._send_notification(row['channel'], self._task_event_text(event)), timeout=15)
                     state = 'api_returned' if returned else 'unknown'
             except BaseException as error:
                 with self._agent_db() as db:
                     db.execute("UPDATE agent_task_outbox SET state='unknown' WHERE id=?", (row['id'],))
+                    if terminal:
+                        db.execute("UPDATE agent_outbox SET state='unknown' WHERE sender=? AND channel=? AND delivery=?", key)
                 if isinstance(error, asyncio.CancelledError):
                     raise
                 continue
             with self._agent_db() as db:
                 db.execute('UPDATE agent_task_outbox SET state=? WHERE id=?', (state, row['id']))
-                event = json.loads(row['payload'])
+                if terminal:
+                    db.execute('UPDATE agent_outbox SET state=? WHERE sender=? AND channel=? AND delivery=?', (state, *key))
                 if state == 'api_returned':
                     db.execute("UPDATE agent_confirmation_context SET shown_event=?,delivery='' "
                                "WHERE sender=? AND channel=? AND epoch=?",
                                (event['id'] if event['kind'] == 'approval' else '', row['sender'], row['channel'], epoch))
 
-    async def _agent_local(self, event, text):
+    async def _agent_local(self, event, text, terminal=None):
         sender, channel = str(event.get_sender_id()), event.unified_msg_origin
         if not self._agent_allowed(sender, channel):
             return
         raw = getattr(event.message_obj, 'raw_message', None)
         mid = (raw.get('message_id') or raw.get('msg_id')) if isinstance(raw, dict) else None
         mid = mid or getattr(event.message_obj, 'message_id', '')
-        delivery = 'local-' + _fingerprint([sender, channel, str(mid)])[:32]
+        delivery = terminal or 'local-' + _fingerprint([sender, channel, str(mid)])[:32]
         key = (sender, channel, delivery)
         with self._agent_db() as db:
-            db.execute("INSERT OR IGNORE INTO agent_outbox VALUES (?,?,?,NULL,'pending',?)", (*key, time.time()))
-            claim = db.execute("UPDATE agent_outbox SET state='sending' WHERE sender=? AND channel=? AND delivery=? AND state='pending'", key)
-            if claim.rowcount != 1:
-                return
+            if terminal:
+                if not self._claim_terminal(db, key):
+                    return
+            else:
+                db.execute("INSERT OR IGNORE INTO agent_outbox VALUES (?,?,?,NULL,'pending',?)", (*key, time.time()))
+                claim = db.execute("UPDATE agent_outbox SET state='sending' WHERE sender=? AND channel=? AND delivery=? AND state='pending'", key)
+                if claim.rowcount != 1:
+                    return
         state = 'blocked'
         if self._agent_allowed(sender, channel):
             try:
@@ -730,6 +815,7 @@ class Main(star.Star):
                 text = '/agent computer revoke ' + revoke[1]
             if text.startswith('/agent'):
                 parts = text.split()
+                terminal = None
                 if parts == ['/agent', 'computer', 'permissions']:
                     status, data = await self._control(event, {'op': 'agent.computer.permissions'})
                 elif parts[:3] in (['/agent', 'computer', 'revoke'], ['/agent', 'computer', 'allow']) and len(parts) == 4:
@@ -809,6 +895,9 @@ class Main(star.Star):
                 elif parts[:2] in (['/agent', 'tasks'], ['/agent', 'approvals']) and len(parts) <= 3:
                     field = 'task_id' if parts[1] == 'tasks' else 'approval_id'
                     status, data = await self._control(event, {'op': 'agent.' + parts[1], **({field: parts[2]} if len(parts) == 3 else {})})
+                elif parts[:2] == ['/agent', 'task-cancel'] and (len(parts) != 3 or re.search('[<>《》〈〉＠@]', parts[2])):
+                    await self._agent_local(event, '取消请只复制确认卡上的完整命令，不要加尖括号、项目名或审批编号。')
+                    return
                 elif parts[:2] in (['/agent', 'approve'], ['/agent', 'deny'], ['/agent', 'task-cancel']) and len(parts) == 3:
                     delivery, _ = self._agent_delivery(event, text, 'agent-control')
                     cancel_task = parts[1] == 'task-cancel'
@@ -846,11 +935,20 @@ class Main(star.Star):
                                                   'conversation': data['subject']['conversation'], 'kind': 'approval', 'body': data}, details=True)
                     if data['state'] != 'pending':
                         reply = f"审批 {data['approval_id']}：{data['state']}，仅限该动作；执行结果请查 /agent tasks {data['subject']['attempt']}。"
+                    if status == 200 and parts[:2] == ['/agent', 'deny']:
+                        terminal = self._denial_notice_key(data, sender, channel, parts[2])
+                        if terminal:
+                            reply = '已拒绝，本次操作未执行。'
+                    if status == 200 and data.get('ok') is True and data['state'] == 'approved' and parts[:3] == ['/agent', 'computer', 'allow']:
+                        reply = '已记录此配置的长期运行授权。可发「查看电脑运行授权」核对；本次运行结果另行通知。'
                 elif data.get('task_id'):
                     kind = ('cancel-request' if parts[:2] == ['/agent', 'task-cancel']
                             and status == 200 and data.get('ok') is True else 'snapshot')
-                    reply = self._task_event_text({'task': data['task_id'], 'project': data['project'],
-                                                  'conversation': data['conversation'], 'kind': kind, 'body': data}, details=True)
+                    task_event = {'task': data['task_id'], 'project': data['project'],
+                                  'conversation': data['conversation'], 'kind': kind, 'body': data}
+                    if kind == 'cancel-request' and data['task_id'] == parts[2]:
+                        terminal = self._task_terminal_key(task_event)
+                    reply = self._task_event_text(task_event, details=not terminal)
                 elif data.get('personality') is not None and data.get('preferences') is None:
                     reply = data.get('display') or data['personality']['display']
                     if data.get('message'):
@@ -866,7 +964,10 @@ class Main(star.Star):
                     reply = self._agent_failure_text(data)
                 else:
                     reply = data.get('reply') or data.get('message') or data.get('state') or str(data.get('error', {}).get('message', status))
-                await self._agent_local(event, reply)
+                if terminal:
+                    await self._agent_local(event, reply, terminal=terminal)
+                else:
+                    await self._agent_local(event, reply)
                 return
             raw = getattr(event.message_obj, 'raw_message', None)
             if not isinstance(raw, dict) or not (raw.get('message_id') or raw.get('msg_id')):

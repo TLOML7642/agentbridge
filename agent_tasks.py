@@ -379,10 +379,11 @@ class TaskRuntime:
                 if not prior:
                     row = db.execute('SELECT * FROM tasks WHERE id=?', (identifier,)).fetchone()
                     if row['state'] in ('queued', 'awaiting_confirmation'):
-                        db.execute("UPDATE tasks SET state='cancelled' WHERE id=?", (identifier,))
+                        result = {'evidence': 'cancelled_before_execution'}
+                        db.execute("UPDATE tasks SET state='cancelled',result=? WHERE id=?", (canonical(result), identifier))
                         self.approvals.revoke(identifier)
                         self.cancels.pop(identifier, None)
-                        self._event(db, row, 'terminal', {'state': 'cancelled', 'result': None})
+                        self._event(db, row, 'terminal', {'state': 'cancelled', 'result': result})
                     elif row['state'] == 'running':
                         self.cancels[identifier].set()
                         self.approvals.revoke(identifier)

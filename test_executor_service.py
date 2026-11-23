@@ -205,8 +205,12 @@ runpy.run_path({str(source / 'agent_actions.py')!r}, run_name='__main__')
         self.wait(pending['task_id'], 'awaiting_confirmation')
         safe = self.submit('computer_open_project', {'project': 'demo'})
         self.wait(safe['task_id'], 'verified')
-        self.runtime.cancel('owner', 'private', 'original', 'assistant', pending['task_id'], 'cancel')
-        self.wait(pending['task_id'], 'cancelled')
+        result = self.runtime.cancel('owner', 'private', 'original', 'assistant', pending['task_id'], 'cancel')
+        self.assertEqual(result['result'], {'evidence': 'cancelled_before_execution'})
+        self.assertEqual(self.wait(pending['task_id'], 'cancelled')['result'], result['result'])
+        events = self.runtime.events('owner', 'private', 'original', 'assistant')['events']
+        self.assertEqual([event['body'] for event in events if event['task'] == pending['task_id'] and event['kind'] == 'terminal'],
+                         [{'state': 'cancelled', 'result': result['result']}])
         self.assertEqual(len(self.calls), 1)
         self.assertNotIn(pending['task_id'], self.runtime.cancels)
 

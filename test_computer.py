@@ -613,6 +613,158 @@ class MobileConfirmation(unittest.TestCase):
         asyncio.run(self.main._agent_tick())
         self.main._send_notification.assert_awaited_once_with(self.event.unified_msg_origin, reply)
 
+    def test_run_card_and_automatic_action_terminal_cover_only_the_matched_reply(self):
+        for tool, kind in (('computer_run_project', 'approval'), ('computer_open_project', 'terminal'),
+                           ('computer_resize_image', 'terminal'), ('computer_edit_image', 'terminal'),
+                           ('computer_run_project', 'terminal')):  # An existing run grant needs no card.
+            with self.subTest(tool=tool, kind=kind):
+                self.watch_trash_reply()
+                data = self.main._control.return_value[1]
+                task = data.pop('approval_card_task')['task_id']
+                data['computer_task_notice'] = dict(task_id=task, tool=tool)
+                channel = self.event.unified_msg_origin
+                payload = dict(task=task, kind=kind, sender='owner', channel=channel,
+                               conversation=data['session_id'], project=data['project'],
+                               body=dict(state='pending' if kind == 'approval' else 'process-ended', tool=tool))
+                with self.main._agent_db() as db:
+                    db.execute('INSERT INTO agent_task_outbox VALUES (?,?,?,?,?)',
+                               ('notice', 'owner', channel, json.dumps(payload), 'api_returned'))
+                asyncio.run(self.main._agent_tick())
+                self.main._send_notification.assert_not_awaited()
+                with self.main._agent_db() as db:
+                    self.assertEqual(db.execute('SELECT state FROM agent_outbox').fetchone()[0], 'covered_by_' + kind)
+                    db.execute('DELETE FROM agent_outbox')
+                    db.execute('DELETE FROM agent_task_outbox')
+
+    def terminal_fixture(self, state='cancelled', *, conversation='original', identifier='a'*32, reason=None):
+        channel = self.event.unified_msg_origin
+        result = (dict(evidence='cancelled_before_execution') if state == 'cancelled' else
+                  dict(reason=reason, evidence='tool_body_not_entered'))
+        event = dict(id='terminal-' + conversation + identifier, task=identifier, kind='terminal', sender='owner',
+                     channel=channel, project='assistant', conversation=conversation, body=dict(state=state, result=result))
+        response = dict(ok=True, task_id=identifier, project='assistant', conversation=conversation, tool='computer_run_project',
+                        state=state, result=result)
+        with self.main._agent_db() as db:
+            db.execute('INSERT INTO agent_task_outbox VALUES (?,?,?,?,?)',
+                       (event['id'], 'owner', channel, json.dumps(event), 'pending'))
+        self.event.get_message_str = lambda: '/agent task-cancel ' + identifier
+        self.main._control = mock.AsyncMock(return_value=(200, response))
+        return event
+
+    def test_direct_and_async_cancel_share_one_claim_and_keep_explicit_query(self):
+        event = self.terminal_fixture()
+        asyncio.run(self.main.agent_message(self.event))
+        asyncio.run(self.main._agent_task_tick())
+        self.main._send_notification.assert_awaited_once_with(self.event.unified_msg_origin, '已取消，未启动执行。')
+        with self.main._agent_db() as db:
+            self.assertEqual(db.execute('SELECT state FROM agent_task_outbox').fetchone()[0], 'coalesced')
+        self.event.message_obj.raw_message = {'message_id': 'new-query'}
+        self.event.get_message_str = lambda: '/agent tasks ' + event['task']
+        asyncio.run(self.main.agent_message(self.event))
+        self.assertEqual(self.main._send_notification.await_count, 2)
+        self.assertIn(event['task'], self.main._send_notification.await_args.args[1])
+
+    def test_async_first_and_unknown_send_are_not_retried_by_the_other_lane(self):
+        for timeout in (False, True):
+            with self.subTest(timeout=timeout):
+                self.terminal_fixture(identifier=('b' if timeout else 'a')*32)
+                self.main._send_notification.reset_mock(side_effect=True)
+                if timeout:
+                    self.main._send_notification.side_effect = TimeoutError()
+                asyncio.run(self.main._agent_task_tick())
+                asyncio.run(self.main.agent_message(self.event))
+                asyncio.run(self.main._agent_task_tick())
+                self.main._send_notification.assert_awaited_once()
+
+    def test_async_lane_cannot_resend_while_direct_cancel_send_is_in_flight(self):
+        self.terminal_fixture()
+
+        async def check():
+            entered, finish = asyncio.Event(), asyncio.Event()
+
+            async def send(*args):
+                entered.set()
+                await finish.wait()
+                raise TimeoutError('synthetic unknown return')
+
+            self.main._send_notification.side_effect = send
+            direct = asyncio.create_task(self.main.agent_message(self.event))
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=2)
+                await self.main._agent_task_tick()
+            finally:
+                finish.set()
+                await direct
+
+        asyncio.run(check())
+        restarted = self.plugin.Main(self.main.context)
+        restarted._send_notification = self.main._send_notification
+        asyncio.run(restarted._agent_task_tick())
+        self.main._send_notification.assert_awaited_once()
+        with self.main._agent_db() as db:
+            self.assertEqual(db.execute("SELECT state FROM agent_outbox WHERE delivery LIKE 'terminal-%'").fetchone()[0], 'unknown')
+            self.assertEqual(db.execute('SELECT state FROM agent_task_outbox').fetchone()[0], 'coalesced')
+
+    def test_running_cancel_ack_is_distinct_from_a_later_terminal(self):
+        self.terminal_fixture()
+        code, response = self.main._control.return_value
+        self.main._control.return_value = code, {**response, 'state': 'running', 'result': None}
+        asyncio.run(self.main.agent_message(self.event))
+        self.assertIn('尚未确认', self.main._send_notification.await_args.args[1])
+        asyncio.run(self.main._agent_task_tick())
+        self.assertEqual(self.main._send_notification.await_count, 2)
+
+    def test_distinct_conversation_does_not_cover_terminal_and_expired_cards_are_not_sent(self):
+        first = self.terminal_fixture()
+        asyncio.run(self.main.agent_message(self.event))
+        self.terminal_fixture(conversation='other-conversation')
+        channel = self.event.unified_msg_origin
+        card = self.trash_approval_event(['a.txt'])
+        card.update(id='expired', task='b'*32, sender='owner', channel=channel)
+        card['body']['expires'] = time.time() - 1
+        closed = {**card, 'id': 'closed', 'task': first['task'], 'conversation': first['conversation'], 'project': first['project'],
+                  'body': {**card['body'], 'expires': time.time() + 30}}
+        with self.main._agent_db() as db:
+            for item in (card, closed):
+                db.execute('INSERT INTO agent_task_outbox VALUES (?,?,?,?,?)',
+                           (item['id'], 'owner', channel, json.dumps(item), 'pending'))
+        asyncio.run(self.main._agent_task_tick())
+        self.assertEqual(self.main._send_notification.await_count, 2)
+        with self.main._agent_db() as db:
+            self.assertEqual([row[0] for row in db.execute("SELECT state FROM agent_task_outbox WHERE id IN ('expired','closed')")],
+                             ['obsolete', 'obsolete'])
+
+    def test_explicit_denial_and_matching_terminal_only_send_once(self):
+        event = self.terminal_fixture('denied', reason='user_denied')
+        approval = 'b'*32
+        self.event.get_message_str = lambda: '/agent deny ' + approval
+        self.main._control.return_value = (200, dict(ok=True, state='denied', reason='user_denied', approval_id=approval,
+            tool='computer_run_project', arguments={'project': 'demo', 'configuration': 'test'}, digest='synthetic',
+            subject=dict(attempt=event['task'], conversation=event['conversation'], project=event['project'],
+                         sender='owner', channel=self.event.unified_msg_origin)))
+        asyncio.run(self.main.agent_message(self.event))
+        asyncio.run(self.main._agent_task_tick())
+        self.main._send_notification.assert_awaited_once_with(self.event.unified_msg_origin, '已拒绝，本次操作未执行。')
+
+    def test_run_card_is_compact_but_keeps_scope_risk_and_copyable_cancel(self):
+        event = self.trash_approval_event(['a.txt'])
+        event.update(task='b'*32)
+        event['body'].update(tool='computer_run_project', arguments=dict(project='demo', configuration='test', binding='private'))
+        compact = self.main._task_event_text(event)
+        for part in ('demo / test', '四分钟', '/agent task-cancel ' + 'b'*32, '不是沙箱', '写文件、联网', '/agent approvals ' + 'a'*32):
+            self.assertIn(part, compact)
+        self.assertNotIn('internal-digest', compact)
+        self.assertIn('/agent task-cancel ' + 'b'*32, compact.splitlines())
+        self.assertIn('/agent approvals ' + 'a'*32, compact.splitlines())
+        self.assertIn('internal-digest', self.main._task_event_text(event, details=True))
+
+    def test_cancel_placeholders_are_rejected_locally_without_control(self):
+        self.event.get_message_str = lambda: '/agent task-cancel <' + 'a'*32 + ' @assistant>'
+        self.main._control = mock.AsyncMock()
+        asyncio.run(self.main.agent_message(self.event))
+        self.main._control.assert_not_awaited()
+        self.assertIn('不要加尖括号', self.main._send_notification.await_args.args[1])
+
     def trash_approval_event(self, paths):
         frozen = json.dumps({'source': {'stat': [1, 2, 29]}})
         return dict(task='internal-task', project='assistant', conversation='internal-conversation', kind='approval',
@@ -763,6 +915,25 @@ class MobileConfirmation(unittest.TestCase):
 
 
 class ComputerTransport(unittest.TestCase):
+    def test_exact_computer_commands_do_not_hide_followups_or_inferred_arguments(self):
+        from assistant_executor import _only_computer_request
+        cases = (
+            ('computer_run_project', dict(project='demo', configuration='synthetic-run'),
+             '运行 Mac 上 `demo` 项目的 PyCharm 配置 `synthetic-run`。'),
+            ('computer_open_project', dict(project='demo'), '打开 Mac 上 PyCharm demo 项目'),
+            ('computer_resize_image', dict(source='~/Pictures/t.png', destination='~/Pictures/out.png', max_pixels='800'),
+             '把图片 Pictures/t.png 缩小到最长边800像素，另存为 ~/Pictures/out.png'),
+            ('computer_edit_image', dict(source='Pictures/t.png', destination='Pictures/out.png', operation='rotate', value='90'),
+             '把 ~/Pictures/t.png 顺时针旋转90度，另存为 Pictures/out.png'),
+        )
+        for tool, args, message in cases:
+            with self.subTest(tool=tool):
+                self.assertTrue(_only_computer_request(message, tool, args))
+                self.assertFalse(_only_computer_request(message + '，另外上次做完了吗？', tool, args))
+                self.assertFalse(_only_computer_request('你觉得是否应该' + message, tool, args))
+        self.assertFalse(_only_computer_request('运行 Mac 上 demo 项目的 PyCharm 配置 wrong。', cases[0][0], cases[0][1]))
+        self.assertFalse(_only_computer_request('把 ~/Pictures/t.png 逆时针旋转90度，另存为 Pictures/out.png', cases[-1][0], cases[-1][1]))
+
     def test_only_exact_standalone_trash_requests_can_be_covered(self):
         from assistant_executor import _only_trash_request
         single = 'computer_trash_file'
@@ -797,13 +968,13 @@ class ComputerTransport(unittest.TestCase):
                 self.assertEqual(executor.call(subject, 'submit', fields), value)
                 opener.return_value.open.assert_called_once()
                 check = ('turn','owner','private','original','assistant','把电脑 Pictures/demo/a.txt 移入废纸篓。')
-                self.assertEqual(executor.covered_trash_task(*check), dict(tool=tool,task_id='a'*32))
+                self.assertEqual(executor.covered_computer_task(*check), dict(tool=tool,task_id='a'*32))
                 for foreign in range(5):
                     parts = list(check);parts[foreign] = 'wrong'
-                    self.assertIsNone(executor.covered_trash_task(*parts))
-                self.assertIsNone(executor.covered_trash_task(*check[:-1],check[-1]+' 怎么恢复？'))
+                    self.assertIsNone(executor.covered_computer_task(*parts))
+                self.assertIsNone(executor.covered_computer_task(*check[:-1],check[-1]+' 怎么恢复？'))
                 executor.call(subject,'submit',{**fields,'call_id':'another-call'})
-                self.assertIsNone(executor.covered_trash_task(*check))
+                self.assertIsNone(executor.covered_computer_task(*check))
 
     def test_completed_chat_status_carries_host_hint_without_rewriting_model_reply(self):
         from agent_runtime import AgentRuntime
@@ -811,7 +982,7 @@ class ComputerTransport(unittest.TestCase):
             root = Path(scratch).resolve()
             task = {'task_id': 'a'*32, 'tool': 'computer_trash_file'}
             broker = types.SimpleNamespace(events=mock.Mock(return_value={'events': []}),
-                                           covered_trash_task=mock.Mock(return_value=task))
+                                           covered_computer_task=mock.Mock(return_value=task))
             runtime = AgentRuntime(root/'agent', lambda *_: 'DS 的原回复', lambda _: str(root), tasks=broker)
             try:
                 text = '把电脑 Pictures/a.txt 移入废纸篓。'
@@ -825,7 +996,8 @@ class ComputerTransport(unittest.TestCase):
                 self.assertEqual(status['state'], 'done')
                 self.assertEqual(status['reply'], 'DS 的原回复')
                 self.assertEqual(status['approval_card_task'], task)
-                broker.covered_trash_task.assert_called_once_with(queued['message_id'],'owner','private',queued['session_id'],'p',text)
+                self.assertEqual(status['computer_task_notice'], task)
+                broker.covered_computer_task.assert_called_once_with(queued['message_id'],'owner','private',queued['session_id'],'p',text)
                 with self.assertRaises(AgentError):
                     runtime.control('other','private','agent.status','p',message_id=queued['message_id'])
             finally:

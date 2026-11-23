@@ -18,6 +18,50 @@ from agent_runtime import AgentError
 
 
 TRASH_TOOLS = frozenset(('computer_trash_file', 'computer_trash_files'))
+NOTICE_TOOLS = TRASH_TOOLS | {'computer_run_project', 'computer_open_project', 'computer_resize_image', 'computer_edit_image'}
+
+
+def _quoted_literal(value):
+    return '(?:' + '|'.join(re.escape(part) for part in (value, '`' + value + '`', '「' + value + '」')) + ')'
+
+
+def _only_computer_request(text, tool, arguments):
+    """Match the concrete request, not a model's claim that its reply is redundant."""
+    if tool in TRASH_TOOLS:
+        return _only_trash_request(text, tool, arguments)
+    if not isinstance(text, str) or len(text) > 2048 or not isinstance(arguments, dict):
+        return False
+    fields = {'computer_run_project': ('project', 'configuration'), 'computer_open_project': ('project',),
+              'computer_resize_image': ('source', 'destination', 'max_pixels'),
+              'computer_edit_image': ('source', 'destination', 'operation', 'value')}.get(tool, ())
+    values = [arguments.get(key) for key in fields]
+    if not fields or any(not isinstance(v, str) or not v or len(v) > 1024 or not v.isprintable() or v != v.strip()
+                         for v in values):
+        return False
+    if tool in ('computer_run_project', 'computer_open_project'):
+        subject = _quoted_literal(arguments['project']) + r'[ ]*(?:项目)?'
+        location = r'(?:Mac[ ]*上(?:的)?[ ]*|电脑上(?:的)?[ ]*)?'
+        if tool == 'computer_run_project':
+            action = (r'运行[ ]*' + location + subject + r'[ ]*的?[ ]*PyCharm[ ]*(?:运行)?配置[ ]*'
+                      + _quoted_literal(arguments['configuration']))
+        else:
+            action = r'打开[ ]*' + location + r'(?:PyCharm[ ]*)?' + subject
+    else:
+        def path(value):
+            suffix = value.removeprefix('~/')
+            return '(?:' + '|'.join(_quoted_literal(p) for p in ((suffix,) if suffix.startswith('/') else (suffix, '~/' + suffix))) + ')'
+
+        operation, amount = (('resize', arguments['max_pixels']) if tool == 'computer_resize_image'
+                             else (arguments['operation'], arguments['value']))
+        amount = re.escape(amount)
+        transform = {'rotate': r'(?:顺时针)?旋转[ ]*' + amount + r'[ ]*(?:度|°)',
+                     'crop': r'居中裁剪(?:为|到)[ ]*' + amount,
+                     'resize': r'(?:缩小|缩放)到[ ]*(?:最长边[ ]*)?' + amount + r'[ ]*像素'}.get(operation)
+        if transform is None:
+            return False
+        action = (r'(?:把|将)[ ]*(?:图片[ ]*)?' + path(arguments['source']) + r'[ ]*' + transform
+                  + r'[ ]*[，,]?[ ]*(?:另存为|另存到)[ ]*' + path(arguments['destination']))
+    return re.fullmatch(r'(?:请[ ]*)?(?:帮我[ ]*)?' + action + r'[。！!.]?', text.strip()) is not None
 
 
 def _only_trash_request(text, tool, arguments):
@@ -203,7 +247,7 @@ class Executor:
                         db.execute('UPDATE calls SET state=?,response=? WHERE id=?',
                                    (state, json.dumps(result, ensure_ascii=False) if result else '', identifier))
 
-    def covered_trash_task(self, message, sender, channel, conversation, project, text):
+    def covered_computer_task(self, message, sender, channel, conversation, project, text):
         if not self.computer_enabled:
             return None
         try:
@@ -213,13 +257,13 @@ class Executor:
             if len(rows) != 1:
                 return None
             tool, state, raw = rows[0]
-            if tool not in TRASH_TOOLS or state != 'returned':
+            if tool not in NOTICE_TOOLS or state != 'returned':
                 return None
             value = json.loads(raw)
             if (value.get('ok') is not True or value.get('reused') is not False or value.get('state') != 'queued'
                     or value.get('conversation') != conversation or value.get('project') != project or value.get('tool') != tool
                     or not re.fullmatch('[a-f0-9]{32}', value.get('task_id', ''))
-                    or not _only_trash_request(text, tool, value.get('arguments'))):
+                    or not _only_computer_request(text, tool, value.get('arguments'))):
                 return None
             return {'task_id': value['task_id'], 'tool': tool}
         except (sqlite3.Error, ValueError, TypeError, AttributeError):

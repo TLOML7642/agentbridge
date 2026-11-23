@@ -373,11 +373,13 @@ class AgentRuntime:
                 'reply': row['response'] or '', 'reused': reused,
                 'completion': 'model_turn_completed' if row['state'] == 'done' else row['state'],
                 'evidence': dict(evidence) if evidence else None}
-        covered_task = getattr(self.tasks, 'covered_trash_task', None)
+        covered_task = getattr(self.tasks, 'covered_computer_task', None)
         if row['state'] == 'done' and callable(covered_task):
             covered = covered_task(row['id'], row['sender'], row['channel'], row['session'], session['project'], row['text'])
             if covered:
-                result['approval_card_task'] = covered
+                result['computer_task_notice'] = covered
+                if covered.get('tool') in ('computer_trash_file', 'computer_trash_files'):
+                    result['approval_card_task'] = covered  # Compatibility with the older plugin.
         if row['state'] in ('failed', 'uncertain', 'cancelled'):
             saved = db.execute('SELECT details FROM message_diagnostics WHERE message=?', (row['id'],)).fetchone()
             try:
