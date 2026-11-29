@@ -374,6 +374,12 @@ class AgentRuntime:
                 'completion': 'model_turn_completed' if row['state'] == 'done' else row['state'],
                 'evidence': dict(evidence) if evidence else None}
         covered_task = getattr(self.tasks, 'covered_computer_task', None)
+        workfiles = getattr(self.services, 'workfiles', None)
+        if workfiles is not None and row['state'] in ('done', 'failed', 'uncertain'):
+            notice = workfiles.notice(dict(sender=row['sender'], channel=row['channel'], conversation=row['session'],
+                                           project=session['project'], attempt=row['id']))
+            if notice:
+                result['workfile_notice'] = notice
         if row['state'] == 'done' and callable(covered_task):
             covered = covered_task(row['id'], row['sender'], row['channel'], row['session'], session['project'], row['text'])
             if covered:

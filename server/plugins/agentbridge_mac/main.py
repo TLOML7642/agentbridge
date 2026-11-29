@@ -29,6 +29,7 @@ MESSAGES_URL = SHIM_URL.rsplit('/v1/', 1)[0] + '/v1/agentbridge/messages'
 AGENT_ENABLED = os.environ.get('AGENTBRIDGE_AGENT_MESSAGES', '0') == '1'
 AGENT_TASKS = os.environ.get('AGENTBRIDGE_AGENT_TASKS', '0') == '1'
 PERSONAL_SERVICES = os.environ.get('AGENTBRIDGE_PERSONAL_SERVICES', '0') == '1'
+WORKFILES = os.environ.get('AGENTBRIDGE_WORKFILES', '0') == '1'
 AGENT_CHANNELS = {s.strip() for s in os.environ.get('AGENTBRIDGE_AGENT_CHANNELS', '').split(',') if s.strip()}
 TOKEN = os.environ.get("SHIM_TOKEN", "")
 TIMEOUT = int(os.environ.get("AGENTBRIDGE_MAC_TIMEOUT", "300"))
@@ -301,6 +302,33 @@ class Main(star.Star):
             return 'api_returned', 'api_success', None, None
         return 'unknown', 'unstructured', None, None
 
+    async def _workfile_preview(self, event, identifier):
+        sender, channel = str(event.get_sender_id()), event.unified_msg_origin
+        if not WORKFILES or not self._agent_allowed(sender, channel):
+            return False
+        status, data = await self._control(event, {'op': 'agent.workfiles.preview', 'operation_id': identifier})
+        preview = data.get('preview')
+        if status != 200 or not isinstance(preview, str) or not 0 < len(preview.encode()) <= 2400:
+            return False
+        proof = hashlib.sha256(preview.encode()).hexdigest()
+        if proof != data.get('proof') or not self._agent_allowed(sender, channel):
+            return False
+        state, _, _, _ = await asyncio.wait_for(self._reminder_adapter_result(channel, preview), timeout=15)
+        if state != 'api_returned':
+            return False
+        status, marked = await self._control(event, {'op': 'agent.workfiles.shown', 'operation_id': identifier, 'proof': proof})
+        return status == 200 and marked.get('ok') is True
+
+    @staticmethod
+    def _workfile_status(data):
+        state = data.get('state')
+        labels = {'saved': '已保存，内容摘要已核对', 'pending': '等待用户查看完整预览并单独确认', 'expired': '审批已过期，未更新',
+                  'version_conflict': '原版本或文件区条件已变化，未更新', 'name_conflict': '同名文件已存在，未覆盖',
+                  'unknown': '结果未知，不重试', 'writing': '结果尚无法核实，不重试'}
+        if state not in labels:
+            return data.get('message') or '当前无法核实文件操作，未自动重试。'
+        return f"{data['name']}：{labels[state]}。" + (f"\nSHA-256：{data['version']}" if state == 'saved' else '')
+
     async def _reminder_tick(self):
         store = self._reminders()
         for _ in range(20 - len(self._reminder_sends)):
@@ -491,8 +519,15 @@ class Main(star.Star):
             state = 'blocked'
             if self._agent_allowed(row['sender'], row['channel']):
                 try:
-                    result = await asyncio.wait_for(self._send_notification(row['channel'], str(text)), timeout=15)
-                    state = 'api_returned' if result else 'unknown'
+                    workfile = data.get('workfile_notice') if WORKFILES else None
+                    preview = workfile.get('operation_id') if workfile and workfile.get('state') == 'pending' else None
+                    if isinstance(preview, str) and re.fullmatch('[a-f0-9]{32}', preview):
+                        state = 'api_returned' if await self._workfile_preview(source, preview) else 'unknown'
+                    else:
+                        if workfile:
+                            text = self._workfile_status(workfile)
+                        result = await asyncio.wait_for(self._send_notification(row['channel'], str(text)), timeout=15)
+                        state = 'api_returned' if result else 'unknown'
                 except BaseException as exc:
                     with self._agent_db() as db:
                         db.execute("UPDATE agent_outbox SET state='unknown' WHERE sender=? AND channel=? AND delivery=?", key)
@@ -883,6 +918,26 @@ class Main(star.Star):
                         'reminder_get' if len(parts) == 3 else 'reminder_list',
                         {'reminder_id': parts[2]} if len(parts) == 3 else {})
                     await self._agent_local(event, self._reminder_reply(result))
+                    return
+                elif parts[:2] == ['/agent', 'workfiles']:
+                    if not WORKFILES:
+                        await self._agent_local(event, '服务器文件区未启用。')
+                        return
+                    match = re.fullmatch(r'/agent workfiles (preview|confirm|status) ([a-f0-9]{32})', text)
+                    if not match:
+                        await self._agent_local(event, '查询：/agent workfiles status <ID>；完整预览：/agent workfiles preview <ID>。')
+                        return
+                    op, identifier = match.groups()
+                    if op == 'preview':
+                        if not await self._workfile_preview(event, identifier):
+                            await self._agent_local(event, '完整预览未能核实，不更新文件。')
+                        return
+                    payload = {'op': 'agent.workfiles.' + op, 'operation_id': identifier}
+                    if op == 'confirm':
+                        delivery, _ = self._agent_delivery(event, text, 'workfiles-control')
+                        payload['proof'] = delivery
+                    _, data = await self._control(event, payload)
+                    await self._agent_local(event, self._workfile_status(data))
                     return
                 elif parts[:2] == ['/agent', 'remind'] and len(parts) == 4 and parts[2] in ('confirm', 'cancel'):
                     delivery, _ = self._agent_delivery(event, text, 'reminder-control')

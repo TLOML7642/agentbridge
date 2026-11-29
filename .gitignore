@@ -15,6 +15,7 @@
 !/agent_protocol.py
 !/agent_character.py
 !/agent_services.py
+!/agent_workfiles.py
 !/agent_driver.mjs
 !/model_budget.mjs
 !/agent_persona.mjs
