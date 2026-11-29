@@ -1002,7 +1002,7 @@ class NativeExecutor:
             if self.tasks.can_submit(turn['subject']['project']):
                 payload['broker'] = self.tasks.issue('chat', turn['subject'], cancel=cancel)
         if self.remote is not None and self.remote.can_computer():
-            payload['computer'] = self.remote.issue('chat', turn['subject'], cancel=cancel)
+            payload['computer'] = self.remote.issue('chat', turn['subject'], cancel=cancel, direct_text=turn['text'])
         for key in ('broker', 'remote_reads', 'services', 'computer'):
             if payload.get(key):
                 payload[key] = {**payload[key], 'diagnostics': str(self.diagnostics.root), 'correlation': turn['id']}

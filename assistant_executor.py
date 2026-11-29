@@ -93,6 +93,26 @@ def _only_trash_request(text, tool, arguments):
                         + r'[ ]*(?:一起[ ]*)?(?:移入|移到|放进)废纸篓[。！!.]?', text.strip()) is not None
 
 
+def _computer_intent(text, tool, arguments):
+    """Require the current user to name the action and target before admission."""
+    if _only_computer_request(text, tool, arguments):
+        return True
+    if tool != 'computer_run_project' or not isinstance(text, str) or len(text) > 2048 or not isinstance(arguments, dict):
+        return False
+    names = [arguments.get(key) for key in ('project', 'configuration')]
+    if any(not isinstance(v, str) or not v or len(v) > 1024 or not v.isprintable() or v != v.strip() for v in names):
+        return False
+    project, config = map(_quoted_literal, names)
+    target = project + r'[ ]*(?:项目)?[ ]*的[ ]*' + config + r'[ ]*(?:运行)?配置'
+    verb = r'(?:运行|启动|跑|试跑)(?:一下|一遍|一次)?'
+    ide = r'(?i:PyCharm)'
+    action = (r'(?:用[ ]*' + ide + r'[ ]*' + verb + '[ ]*' + target
+              + '|' + verb + '[ ]*' + target
+              + r'|(?:把|将)[ ]*' + target + r'[ ]*(?:在[ ]*' + ide + r'[ ]*(?:里|中)?[ ]*)?' + verb + ')')
+    return re.fullmatch(r'(?:请(?:你)?|麻烦(?:你)?)?[ ]*(?:帮我[ ]*)?' + action
+                        + r'(?:[ ]*吧)?[。！!.]?', text.strip()) is not None
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
@@ -163,12 +183,12 @@ class Executor:
         finally:
             db.close()
 
-    def issue(self, kind, subject, ttl=120, cancel=None):
+    def issue(self, kind, subject, ttl=120, cancel=None, direct_text=''):
         if kind != 'chat':
             raise AgentError('AUTH_FAIL', '服务器不签发实际执行授权')
         token = secrets.token_hex(32)
         with self.lock:
-            self.capabilities[token] = (dict(subject), time.monotonic() + ttl, cancel or threading.Event())
+            self.capabilities[token] = (dict(subject), time.monotonic() + ttl, cancel or threading.Event(), direct_text)
         return {'socket': self.socket_path, 'capability': token}
 
     def revoke_capability(self, token):
@@ -191,6 +211,8 @@ class Executor:
         computer_request = op == 'computer_inspect' or (op == 'submit' and payload.get('tool') in INPUTS)
         if computer_request and not self.can_computer():
             raise AgentError('WRITES_DISABLED', '电脑助手尚未启用')
+        if op == 'submit' and computer_request and not _computer_intent(cap[3], payload['tool'], payload['arguments']):
+            raise AgentError('COMPUTER_INTENT_REQUIRED', '本轮未明确要求这个电脑动作及目标，未登记或执行')
         if op == 'submit' and not computer_request and not self.can_submit(subject['project']):
             raise AgentError('WRITES_DISABLED', '该项目没有后台动作授权')
         fields = {key: value for key, value in payload.items() if key not in ('capability', 'op')}
