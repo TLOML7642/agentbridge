@@ -63,6 +63,13 @@ def reminder_retry(text):
     return ('试' in text and re.fullmatch(r'(?:你|请|麻烦|帮我|现在|再|重新|试试|试一下|试下|试一次|试试看|试看|重试|一下|一次|看看|看|吧|呢|啊|呀|好|了|[。！!？?，,\s])+', text) is not None)
 
 
+def finite_followup(text):
+    return not re.search(r'[？?]', text) and bool(re.fullmatch(
+        r'(?:对[，,。]?\s*|那|再|还有|另外|这周|本周|剩|也|时间|内容|同样|不变|一样|设置|加上|安排|'
+        r'的|天|两|二|三|四|五|六|七|个|一下|吧|今天|明天|后天|和|与|及|、|[年月日号周星期一二三四五六日天\d，,。！？?\s+\-])+',
+        text.strip()))
+
+
 def reminder_context(db, message, now=None):
     """Only host-owned direct user messages in this exact recent conversation."""
     retry = reminder_retry(message['text'])
@@ -70,7 +77,17 @@ def reminder_context(db, message, now=None):
     rows = db.execute('SELECT id,text,state,created FROM messages WHERE sender=? AND channel=? AND session=? AND seq<? '
                       'ORDER BY seq DESC LIMIT 6', (message['sender'], message['channel'], message['session'], message['seq'])).fetchall()
     if not retry:
-        return {'recent': [row['id'] for row in rows if row['state'] == 'done' and 0 <= now - row['created'] <= 7200]}
+        if not finite_followup(message['text']):
+            return None
+        recent = []
+        for row in rows:
+            if row['state'] != 'done' or not 0 <= now - row['created'] <= 7200:
+                break
+            direct, recurring = reminder_set_intent(row['text'])
+            if recurring or not (direct or finite_followup(row['text']) or reminder_retry(row['text'])):
+                break
+            recent.append(row['id'])
+        return {'recent': recent}
     for row in rows:
         if row['state'] != 'done' or not 0 <= now - row['created'] <= 7200:
             return None
@@ -96,7 +113,7 @@ def reminder_set_intent(text):
     if not marker:
         return False, False
     prefix = text[:marker.start()]
-    if re.search(r'不要|别|无需|不用|不必|取消|撤销|是否|怎么|如何|能否|能不能|看看|了解|知道|解释|explain|do not|don.t|'
+    if re.search(r'不要|别|无需|不用|不必|取消|撤销|查询|查查|回忆|还记得|上一次|上回|是否|怎么|如何|能否|能不能|看看|了解|知道|解释|explain|do not|don.t|'
                  r'阅读|读取|文档|文件|指令|工具|read\b|instructions?\b', prefix, re.I):
         return False, False
     direct = bool(re.match(
@@ -155,6 +172,7 @@ class ServiceQueue:
                   seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE,sender TEXT,channel TEXT,
                   conversation TEXT,project TEXT,attempt TEXT,call_id TEXT,tool TEXT,arguments TEXT,
                   digest TEXT,state TEXT,result TEXT,expires REAL,UNIQUE(attempt,call_id));
+                CREATE TABLE IF NOT EXISTS service_reminder_references(id TEXT PRIMARY KEY,value TEXT NOT NULL);
             ''')
         self.socket_path = str(self.root / ('svc-' + secrets.token_hex(5) + '.sock'))
         if len(self.socket_path.encode()) >= 104:
@@ -222,10 +240,7 @@ class ServiceQueue:
             if accepted_at is not None and set_allowed:
                 dates = reminder_dates(direct_text, accepted_at)
                 implicit = bool(re.fullmatch(r'[^。！？?\n]{1,100}别让我忘了[。！!]?', direct_text))
-                followup = (not explicit and not implicit and bool(re.fullmatch(
-                    r'(?:对[，,。]?\s*|那|再|还有|另外|这周|本周|剩|也|时间|内容|同样|不变|一样|设置|加上|安排|'
-                    r'的|天|两|二|三|四|五|六|七|个|一下|吧|今天|明天|后天|和|与|及|、|[年月日号周星期一二三四五六日天\d，,。！？?\s+\-])+',
-                    direct_text.strip())))
+                followup = not explicit and not implicit and finite_followup(direct_text)
                 set_allowed = explicit or implicit
                 if followup:
                     recent = (reminder_context or {}).get('recent', [])
@@ -354,6 +369,9 @@ class ServiceQueue:
                                "tool,arguments,digest,state,expires) VALUES (?,?,?,?,?,?,?,?,?,?,'pending',?)",
                                (identifier, subject['sender'], subject['channel'], subject['conversation'], subject['project'],
                                 subject['attempt'], call, tool, encoded, digest, self.clock() + 120))
+                    if tool == 'reminder_set' and cap[8]:
+                        ref = {key: cap[8][key] for key in ('id', 'due', 'timezone')}
+                        db.execute('INSERT INTO service_reminder_references VALUES (?,?)', (identifier, json.dumps(ref)))
         # Bounded wait for the existing server poller, never a reminder timer.
         deadline = time.monotonic() + 3
         while not self.closed and time.monotonic() < deadline and not cap[1].wait(.05):
@@ -381,9 +399,19 @@ class ServiceQueue:
     def pending(self, sender, channel):
         with self.db() as db:
             self._expire(db, self.clock())
-            rows = db.execute("SELECT id,tool,arguments,expires FROM service_requests WHERE sender=? AND channel=? AND state='pending' ORDER BY seq LIMIT 20",
+            rows = db.execute("SELECT r.id,r.tool,r.arguments,r.expires,b.value AS reference FROM service_requests r "
+                              "LEFT JOIN service_reminder_references b ON r.id=b.id "
+                              "WHERE r.sender=? AND r.channel=? AND r.state='pending' ORDER BY r.seq LIMIT 20",
                               (sender, channel)).fetchall()
-            return {'ok': True, 'requests': [dict(row) | {'arguments': json.loads(row['arguments'])} for row in rows]}
+            requests = []
+            for row in rows:
+                value = dict(row)
+                reference = value.pop('reference')
+                value['arguments'] = json.loads(value['arguments'])
+                if reference:
+                    value['arguments']['_reference'] = json.loads(reference)
+                requests.append(value)
+            return {'ok': True, 'requests': requests}
 
     def resolve(self, sender, channel, identifier, result):
         if not isinstance(result, str) or len(result.encode()) > 16384:

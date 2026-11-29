@@ -153,7 +153,7 @@ class Reminders:
 
     def _execute(self, db, sender, channel, tool, args, now):
         fields = {'reminder_draft': ({'due_at', 'content'}, {'timezone', 'reminder_id'}),
-                  'reminder_set': ({'due_at', 'content'}, {'timezone', 'reminder_id'}),
+                  'reminder_set': ({'due_at', 'content'}, {'timezone', 'reminder_id', '_reference'}),
                   'reminder_list': (set(), set()), 'reminder_get': ({'reminder_id'}, set()),
                   'reminder_cancel': ({'reminder_id'}, set()),
                   'reminder_confirm': ({'reminder_id'}, set())}
@@ -179,6 +179,14 @@ class Reminders:
                     or not isinstance(zone, str) or len(zone) > 100):
                 raise ReminderError('内容须为 1 至 1000 字符，时区须明确。')
             due = absolute_time(args['due_at'], zone, now)
+            if '_reference' in args:
+                reference = args['_reference']  # Inserted only by the authenticated service mailbox.
+                if not isinstance(reference, dict) or set(reference) != {'id', 'due', 'timezone'} or 'reminder_id' in args:
+                    raise ReminderError('有限追加的原提醒未绑定。')
+                base = self._row(db, sender, channel, reference['id'])
+                if (base['state'] not in ('active', 'sending', 'api_returned', 'api_error', 'unknown', 'blocked')
+                        or base['due'] != reference['due'] or base['timezone'] != reference['timezone'] or base['content'] != content):
+                    raise ReminderError('原提醒已取消、过期或变化，未追加。')
             target = args.get('reminder_id', '')
             version = None
             if target:

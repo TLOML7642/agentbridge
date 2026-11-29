@@ -245,7 +245,7 @@ class Main(star.Star):
                 try:
                     state, category, ret, errcode = await asyncio.wait_for(
                         self._reminder_adapter_result(row['channel'], Reminders.notification(row)), timeout=15)
-                except TimeoutError:
+                except (TimeoutError, asyncio.TimeoutError):
                     category = 'timeout'
                 finally:
                     elapsed = round((time.monotonic() - started) * 1000)
@@ -284,7 +284,7 @@ class Main(star.Star):
                 pass
         try:
             returned = await self._send_notification(channel, content)
-        except TimeoutError:
+        except (TimeoutError, asyncio.TimeoutError):
             raise
         except Exception:
             returned = None

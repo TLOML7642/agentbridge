@@ -307,6 +307,14 @@ class ReminderTests(unittest.TestCase):
         for content in ('', 'x' * 1001, '\0'):
             self.assertFalse(self.call('draft', {'due_at': '2028-01-01T10:00', 'content': content})['ok'])
 
+    def test_pending_extension_rechecks_reference_after_cancellation(self):
+        original = self.setting()['reminder']
+        bound = {key: original[key] for key in ('id', 'due', 'timezone')}
+        self.assertFalse(self.setting(delta=86460, _reference=bound | {'due': original['due'] + 1})['ok'])
+        self.call('cancel', {'reminder_id': original['id']})
+        self.assertFalse(self.setting(delta=86460, _reference=bound)['ok'])
+        self.assertEqual(len(self.call('list')['reminders']), 1)
+
     def test_file_actions_other_recipients_and_unknown_fields_rejected(self):
         for tool, args in [('create_text', {'path': 'x', 'text': 'x'}), ('run_command', {'program': '/bin/echo'}),
                            ('draft', {'content': 'x', 'due_at': '2028-01-01T10:00', 'sender': 'other'}),

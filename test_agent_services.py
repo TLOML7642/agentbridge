@@ -394,6 +394,15 @@ class ReminderContextTests(unittest.TestCase):
             self.send('retry-' + str(index), '再试试')
             self.assertIsNone(self.calls[-1]['reminder_context'])
 
+    def test_finite_dates_only_carry_uninterrupted_direct_context(self):
+        original = self.send('first', '明天9点提醒我喝水')
+        ambiguous = self.send('vague', '这周剩的两天也设置一下吧')
+        self.send('dates', '周四和周五')
+        self.assertEqual(self.calls[-1]['reminder_context'], {'recent': [ambiguous['message_id'], original['message_id']]})
+        self.send('another-topic', '这周哪天开会？')
+        self.send('dates-again', '周四和周五')
+        self.assertEqual(self.calls[-1]['reminder_context'], {'recent': []})
+
     def test_context_expires_and_is_not_imported_across_new_session_or_project(self):
         original = self.send('initial', '明天9点提醒我喝水')
         with self.runtime.db() as db:
