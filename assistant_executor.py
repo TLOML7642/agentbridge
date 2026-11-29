@@ -184,17 +184,37 @@ class Executor:
         op = payload.get('op')
         allowed = {'submit': {'capability', 'op', 'call_id', 'tool', 'arguments'},
                    'read': {'capability', 'op', 'operation', 'value', 'range'},
-                   'computer_inspect': {'capability', 'op', 'operation', 'value'}}
+                   'computer_inspect': {'capability', 'op', 'operation', 'value'},
+                   'tasks': {'capability', 'op', 'task_id'}}
         if op not in allowed or set(payload) != allowed[op]:
             raise AgentError('AUTH_FAIL', '执行接口用途或字段无效')
         from computer_actions import INPUTS
-        computer_request = op == 'computer_inspect' or (op == 'submit' and payload.get('tool') in INPUTS)
+        computer_request = op in ('computer_inspect', 'tasks') or (op == 'submit' and payload.get('tool') in INPUTS)
         if computer_request and not self.can_computer():
             raise AgentError('WRITES_DISABLED', '电脑助手尚未启用')
         if op == 'submit' and not computer_request and not self.can_submit(subject['project']):
             raise AgentError('WRITES_DISABLED', '该项目没有后台动作授权')
         fields = {key: value for key, value in payload.items() if key not in ('capability', 'op')}
-        return self.call(subject, op, fields)
+        if op != 'tasks':
+            return self.call(subject, op, fields)
+        identifier = fields['task_id']
+        if not isinstance(identifier, str) or not re.fullmatch('[a-f0-9]{32}', identifier):
+            raise AgentError('INVALID_MESSAGE', '只接受完整可信电脑任务号，不接受提醒请求号')
+        try:
+            result = self.call(subject, op, fields)
+        except AgentError as exc:
+            if exc.code in ('MAC_OFFLINE', 'EXECUTOR_UNKNOWN'):
+                return {'ok': True, 'value': {'task_id': identifier, 'state': 'unavailable_or_unknown', 'message': '目前查不实 Mac 任务'}}
+            raise
+        if result.get('ok') is not True:
+            if result.get('code') == 'NOT_FOUND':
+                raise AgentError('NOT_FOUND', '当前来源、项目和会话未找到对应任务')
+            return {'ok': True, 'value': {'task_id': identifier, 'state': 'unavailable_or_unknown', 'message': '目前查不实 Mac 任务'}}
+        if (result.get('task_id') != identifier or result.get('project') != subject['project']
+                or result.get('conversation') != subject['conversation']):
+            raise AgentError('EXECUTOR_UNKNOWN', '任务证据未匹配当前会话')
+        return {'ok': True, 'value': {key: result[key] for key in
+                ('task_id', 'state', 'tool', 'project', 'result', 'successor_task_id') if key in result}}
 
     def call(self, subject, op, fields):
         subject = {key: subject[key] for key in ('sender', 'channel', 'project', 'conversation', 'attempt')}
@@ -203,7 +223,7 @@ class Executor:
         digest = hashlib.sha256(body).hexdigest()
         identifier = hashlib.sha256(json.dumps([subject['sender'], subject['channel'], subject['attempt'], op,
                                     fields.get('call_id', fields.get('delivery_id', digest))]).encode()).hexdigest()
-        mutating = op in ('submit', 'approve', 'deny', 'cancel', 'approve_run', 'revoke_permission')
+        mutating = op in ('submit', 'approve', 'deny', 'cancel', 'approve_run', 'revoke_permission', 'renew')
         # Commit intent before opening the socket. A crash here is unknown, not
         # evidence of no side effect. No background loop scans this table.
         with self.lock:

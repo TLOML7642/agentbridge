@@ -61,6 +61,8 @@ class ApprovalAuthority:
                 CREATE TABLE IF NOT EXISTS decisions(
                   sender TEXT,channel TEXT,delivery TEXT,digest TEXT,response TEXT,
                   PRIMARY KEY(sender,channel,delivery));
+                CREATE TABLE IF NOT EXISTS approval_details_shown(
+                  id TEXT PRIMARY KEY,digest TEXT NOT NULL,shown_at REAL NOT NULL);
             ''')
             db.execute("UPDATE attempts SET state='interrupted' WHERE state='active'")
             db.execute("UPDATE approvals SET state='revoked',updated=? WHERE state IN ('pending','approved')", (self.clock(),))
@@ -157,7 +159,10 @@ class ApprovalAuthority:
             db.execute("UPDATE approvals SET state='expired',updated=? WHERE id=?", (now, row['id']))
             row = db.execute('SELECT * FROM approvals WHERE id=?', (row['id'],)).fetchone()
         request = json.loads(row['request'])
-        return {'ok': True, 'approval_id': row['id'], 'state': row['state'], 'tool': request['tool'],
+        details_shown = (row['state'] == 'pending' and request['tool'] == 'computer_run_project'
+                         and db.execute('SELECT 1 FROM approval_details_shown WHERE id=? AND digest=?',
+                                        (row['id'], row['digest'])).fetchone() is not None)
+        return {'ok': True, 'approval_id': row['id'], 'state': row['state'], 'tool': request['tool'], 'details_shown': details_shown,
                 'reason': {'denied': 'user_denied', 'expired': 'approval_expired',
                            'revoked': 'approval_revoked'}.get(row['state']),
                 'arguments': request['arguments'], 'digest': row['digest'], 'subject': request['subject'],
@@ -182,6 +187,20 @@ class ApprovalAuthority:
                 raise AgentError('NOT_FOUND', '审批不存在或不属于当前来源、会话和项目')
             return values[0] if identifier else {'ok': True, 'approvals': values}
 
+    def mark_details(self, sender, channel, conversation, project, identifier, digest):
+        with self.db() as db:
+            row = db.execute('SELECT * FROM approvals WHERE id=? AND digest=?', (identifier, digest)).fetchone()
+            if row is None:
+                raise AgentError('APPROVAL_DENIED', '风险详情未匹配本次审批')
+            request = json.loads(row['request'])
+            subject = request['subject']
+            if (tuple(subject[key] for key in ('sender', 'channel', 'conversation', 'project')) != (sender, channel, conversation, project)
+                    or request['tool'] != 'computer_run_project' or request['epoch'] != 'host:' + self.boot
+                    or self._view(db, row)['state'] != 'pending'):
+                raise AgentError('APPROVAL_DENIED', '不是当前会话内的待审批 PyCharm 任务')
+            db.execute('INSERT OR IGNORE INTO approval_details_shown VALUES (?,?,?)', (identifier, digest, self.clock()))
+            return {'ok': True}
+
     def decide(self, sender, channel, conversation, project, identifier, delivery, allow, remember=False):
         required(delivery, 128)
         if type(allow) is not bool or type(remember) is not bool or remember and not allow:
@@ -205,8 +224,8 @@ class ApprovalAuthority:
                 raise AgentError('APPROVAL_DENIED', '审批已处理、撤销或过期')
             if remember:
                 request = json.loads(row['request'])
-                if request['tool'] != 'computer_run_project' or request['epoch'] != 'host:' + self.boot:
-                    raise AgentError('APPROVAL_DENIED', '仅明确的已有运行配置审批可授予长期权限')
+                if request['tool'] != 'computer_run_project' or request['epoch'] != 'host:' + self.boot or not value['details_shown']:
+                    raise AgentError('APPROVAL_DENIED', '请先查看本任务的完整长期授权风险，再单独决定；没有运行')
                 import computer_permissions
                 computer_permissions.create(db, subject, request['arguments'])
             db.execute('UPDATE approvals SET state=?,updated=? WHERE id=?', ('approved' if allow else 'denied', self.clock(), identifier))

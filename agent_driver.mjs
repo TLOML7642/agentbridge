@@ -269,7 +269,9 @@ async function main() {
     ctx.systemPrompt.section({ name: 'bridge:server-location', order: 14,
       text: '当前对话运行在服务器助手，不是Mac。' + (request.computer
         ? '电脑助手仅提供本轮列出的固定computer工具，不能声称具有任意文件读取、项目运行或GUI能力。'
-        : '文件工具和Mac动作尚未连接，不能声称读取了Mac或服务器文件。')
+        : 'Mac 动作和源码读取未连接。')
+        + (request.services?.workfiles ? '仅本轮列出的workfiles_*可处理独立服务器文本区，Mac离线也能使用。'
+          : '未开放独立服务器文本区。')
         + '工作目录只用于会话持久化，不代表文件工具目标或Mac在线状态。不可用的电脑请求直接说明不可用，不登记或承诺稍后执行。' });
   }
   tool('recent_tasks', {}, async () => JSON.stringify(request.recent_tasks ?? []));
@@ -286,7 +288,8 @@ async function main() {
       : request.read_mode === 'remote' ? 'server assistant; fixed Mac executor, live availability not implied'
       : localReads ? 'legacy local executor' : 'server assistant; Mac tools unavailable',
     search_scope: localReads ? request.read_scope ?? { scope: 'unknown; host binding not supplied' } : null,
-    reminders: request.services ? 'one-shot WeChat message reminders only, not device alarms; recurring/workday schedules unsupported; clarify ambiguous time' : 'disabled' });
+    reminders: request.services ? 'one-shot WeChat message reminders only, not device alarms; recurring/workday schedules unsupported; clarify ambiguous time' : 'disabled',
+    workfiles: request.services?.workfiles ? 'dedicated server text workspace; independent of Mac; no arbitrary file access' : 'disabled' });
   });
   if (request.services) {
     const service = (name, parameters, effect = 'read') => tool(name, parameters,
@@ -400,6 +403,9 @@ async function main() {
         + 'EXECUTOR_UNKNOWN只表示结果未核实，不能据此断定执行器不可用；不承诺恢复后自动重试，不重放旧调用。'
         + 'computer_open_project仅请求PyCharm打开项目，不会运行项目，不能报告项目已运行。'
         + 'computer_configurations只列该项目已有Python运行配置；只有一个时可采用，有多个且上下文不明确才询问。'
+        + '按可信的后台任务号用computer_task_status只读查询，不能用提醒request_id，不能把不可达当没有任务。'
+        + '排队、等确认、审批过期未执行、取消和已向PyCharm发出启动请求不同；启动请求不是程序完成或目标验证。'
+        + '仅在查询证实审批过期且未进入工具时提示用户可自行发 /agent task-renew <完整任务ID>，模型不能续办。'
         + 'computer_run_project由Mac宿主微信确认或已有长期授权，尝试在唯一匹配项目窗口点击当前已选中的同名Run菜单，'
         + '不切换配置、不发送泛化快捷键，不运行任意脚本；权限不足/菜单或窗口不匹配就停止。'
         + '运行配置可修改文件和访问网络，不能当低风险免确认。收到run-menu-request证据仅说明发起运行，不等于程序成功或目标完成。'
@@ -423,6 +429,11 @@ async function main() {
       JSON.stringify(await rpc(request.computer, 'computer_inspect', { operation: 'folder', value: args.path }, exec.signal)));
     tool('computer_configurations', { project: { type: 'string', required: true } }, async (args, exec) =>
       JSON.stringify(await rpc(request.computer, 'computer_inspect', { operation: 'configurations', value: args.project }, exec.signal)));
+    tool('computer_task_status', { task_id: { type: 'string', required: true } }, async ({ task_id }, exec) => {
+      untrustedToolRead = true;
+      untrustedReminderRead = true;
+      return JSON.stringify((await rpc(request.computer, 'tasks', { task_id }, exec.signal)).value);
+    });
     for (const [name, fields] of [['computer_open_project', ['project']],
       ['computer_resize_image', ['source', 'destination', 'max_pixels']], ['computer_trash_file', ['path']],
       ['computer_run_project', ['project', 'configuration']], ['computer_trash_files', ['paths']],

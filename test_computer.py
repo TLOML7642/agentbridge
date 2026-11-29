@@ -746,17 +746,65 @@ class MobileConfirmation(unittest.TestCase):
         asyncio.run(self.main._agent_task_tick())
         self.main._send_notification.assert_awaited_once_with(self.event.unified_msg_origin, '已拒绝，本次操作未执行。')
 
-    def test_run_card_is_compact_but_keeps_scope_risk_and_copyable_cancel(self):
+    def test_run_card_is_short_and_details_keep_scope_risk_and_copyable_cancel(self):
         event = self.trash_approval_event(['a.txt'])
         event.update(task='b'*32)
         event['body'].update(tool='computer_run_project', arguments=dict(project='demo', configuration='test', binding='private'))
         compact = self.main._task_event_text(event)
-        for part in ('demo / test', '四分钟', '/agent task-cancel ' + 'b'*32, '不是沙箱', '写文件、联网', '/agent approvals ' + 'a'*32):
+        for part in ('demo / test', '四分钟', '仅授权本次', '查看本次审批详情', '/agent approvals ' + 'a'*32):
             self.assertIn(part, compact)
-        self.assertNotIn('internal-digest', compact)
-        self.assertIn('/agent task-cancel ' + 'b'*32, compact.splitlines())
+        for part in ('internal-digest', '不是沙箱', '长期', 'task-cancel'):
+            self.assertNotIn(part, compact)
         self.assertIn('/agent approvals ' + 'a'*32, compact.splitlines())
-        self.assertIn('internal-digest', self.main._task_event_text(event, details=True))
+        detail = self.main._task_event_text(event, details=True)
+        for part in ('internal-digest', '不是沙箱', '可能写文件或访问网络', '日常代码修改不撤销授权'):
+            self.assertIn(part, detail)
+        self.assertIn('/agent task-cancel ' + 'b'*32, detail.splitlines())
+
+    def test_run_risk_requires_complete_send_then_separate_long_decision(self):
+        self.stack.enter_context(mock.patch.object(self.plugin, 'AGENT_TASKS', True))
+        channel = self.event.unified_msg_origin
+        body = dict(ok=True, tool='computer_run_project', approval_id='a'*32, digest='d'*64, state='pending',
+                    expires=time.time() + 120, arguments={'project': 'demo', 'configuration': 'test'},
+                    subject=dict(attempt='b'*32, conversation='original', project='assistant', sender='owner', channel=channel))
+        self.event.get_message_str = lambda: '以后允许此配置运行'
+        self.main._control = mock.AsyncMock(return_value=(200, {'ok': True, 'approvals': [body]}))
+        asyncio.run(self.main.agent_message(self.event))
+        self.main._control.assert_awaited_once()
+        self.assertIn('没有执行', self.main._send_notification.await_args.args[1])
+        self.event.message_obj.raw_message = {'message_id': 'details'}
+        self.event.get_message_str = lambda: '/agent approvals ' + body['approval_id']
+        self.main._control = mock.AsyncMock(side_effect=[(200, body), (200, {'ok': True})])
+        self.main._send_notification.return_value = {'ret': 0, 'errcode': 0}
+        asyncio.run(self.main.agent_message(self.event))
+        self.assertEqual(self.main._control.await_args.args[1], {'op': 'agent.approval.details-shown', 'approval_id': 'a'*32, 'digest': 'd'*64})
+        self.assertIn('不是沙箱', self.main._send_notification.await_args.args[1])
+        self.event.message_obj.raw_message = {'message_id': 'separate-long-decision'}
+        self.event.get_message_str = lambda: '以后允许此配置运行'
+        self.main._control = mock.AsyncMock(side_effect=[(200, {'ok': True, 'approvals': [body | {'details_shown': True}]}),
+                                                        (200, {'ok': True, 'state': 'approved'})])
+        asyncio.run(self.main.agent_message(self.event))
+        self.assertEqual(self.main._control.await_args.args[1]['op'], 'agent.computer.allow')
+
+    def test_unknown_task_query_does_not_display_empty_list(self):
+        self.event.get_message_str = lambda: '/agent tasks ' + 'b'*32
+        self.main._control = mock.AsyncMock(return_value=(503, {'ok': False, 'code': 'MAC_OFFLINE', 'tasks': []}))
+        asyncio.run(self.main.agent_message(self.event))
+        self.assertIn('目前查不实', self.main._send_notification.await_args.args[1])
+        self.assertNotIn('没有后台任务', self.main._send_notification.await_args.args[1])
+
+    def test_task_renew_is_strict_control_and_not_execution_success(self):
+        self.stack.enter_context(mock.patch.object(self.plugin, 'AGENT_TASKS', True))
+        original = 'b'*32
+        renewed = 'c'*32
+        self.event.get_message_str = lambda: '/agent task-renew ' + original
+        self.main._control = mock.AsyncMock(return_value=(200, {'ok': True, 'task_id': renewed, 'renewed_from': original, 'state': 'queued'}))
+        self.main._request = mock.AsyncMock()
+        asyncio.run(self.main.agent_message(self.event))
+        self.assertEqual(self.main._control.await_args.args[1]['task_id'], original)
+        self.assertIn('独立审批', self.main._send_notification.await_args.args[1])
+        self.assertNotIn('已完成', self.main._send_notification.await_args.args[1])
+        self.main._request.assert_not_awaited()
 
     def test_cancel_placeholders_are_rejected_locally_without_control(self):
         self.event.get_message_str = lambda: '/agent task-cancel <' + 'a'*32 + ' @assistant>'
@@ -915,6 +963,31 @@ class MobileConfirmation(unittest.TestCase):
 
 
 class ComputerTransport(unittest.TestCase):
+    def test_task_lookup_uses_only_bound_scope_and_never_mutates(self):
+        from assistant_executor import Executor
+        with tempfile.TemporaryDirectory(prefix='computer-status-') as scratch:
+            executor = Executor(Path(scratch).resolve(), 'http://127.0.0.1:12345', 'synthetic-secret',
+                                types.SimpleNamespace(target=lambda _: 'unavailable'), computer_enabled=True)
+            self.addCleanup(executor.close)
+            subject = dict(sender='owner', channel='private', project='assistant', conversation='original', attempt='turn')
+            cap = executor.issue('chat', subject)['capability']
+            task_id = 'b' * 32
+            payload = {'op': 'tasks', 'capability': cap, 'task_id': task_id}
+            executor.call = mock.Mock(return_value={'ok': True, 'task_id': task_id, 'project': 'assistant', 'conversation': 'original',
+                                                   'state': 'awaiting_confirmation', 'arguments': {'binding': 'private'}})
+            self.assertEqual(executor.rpc(payload)['value'],
+                             {'task_id': task_id, 'project': 'assistant', 'state': 'awaiting_confirmation'})
+            executor.call.assert_called_once_with(subject, 'tasks', {'task_id': task_id})
+            for alternate in ({'op': 'renew'}, {'task_id': 'a' * 64}, {'conversation': 'outside'}):
+                with self.assertRaises(AgentError):
+                    executor.rpc(payload | alternate)
+            executor.call.side_effect = AgentError('MAC_OFFLINE', 'synthetic')
+            self.assertEqual(executor.rpc(payload)['value']['state'], 'unavailable_or_unknown')
+            executor.call.side_effect = None
+            executor.call.return_value = {'ok': False, 'code': 'NOT_FOUND'}
+            with self.assertRaises(AgentError) as error:
+                executor.rpc(payload)
+            self.assertEqual(error.exception.code, 'NOT_FOUND')
     def test_exact_computer_commands_do_not_hide_followups_or_inferred_arguments(self):
         from assistant_executor import _only_computer_request
         cases = (

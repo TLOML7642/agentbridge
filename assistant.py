@@ -43,7 +43,7 @@ CONTROL_FIELDS = {
 }
 MAC_CONTROLS = frozenset(('agent.tasks', 'agent.task.cancel', 'agent.approvals',
                           'agent.approve', 'agent.deny', 'agent.events', 'agent.computer.permissions',
-                          'agent.computer.revoke', 'agent.computer.allow'))
+                          'agent.computer.revoke', 'agent.computer.allow', 'agent.task.renew', 'agent.approval.details-shown'))
 
 
 class App:
@@ -165,6 +165,7 @@ class App:
             if self.executor is None:
                 raise AgentError('MAC_TOOLS_UNAVAILABLE', 'Mac工具尚未连接，没有登记或排队执行；旧/mac已停用')
             fields = {'agent.tasks': {'task_id'}, 'agent.task.cancel': {'task_id', 'delivery_id'},
+                      'agent.task.renew': {'task_id', 'delivery_id'}, 'agent.approval.details-shown': {'approval_id', 'digest'},
                       'agent.approvals': {'approval_id'}, 'agent.approve': {'approval_id', 'delivery_id'},
                       'agent.deny': {'approval_id', 'delivery_id'}, 'agent.events': {'after'},
                       'agent.computer.permissions': set(), 'agent.computer.revoke': {'permission_id', 'delivery_id'},
@@ -180,6 +181,7 @@ class App:
             subject = dict(sender=sender, channel=channel, conversation=conversation, project=project,
                            attempt='control')
             return self.executor.call(subject, {'agent.tasks': 'tasks', 'agent.task.cancel': 'cancel',
+                                      'agent.task.renew': 'renew', 'agent.approval.details-shown': 'details_shown',
                                       'agent.approvals': 'approvals', 'agent.approve': 'approve', 'agent.deny': 'deny',
                                       'agent.computer.permissions': 'permissions', 'agent.computer.revoke': 'revoke_permission',
                                       'agent.computer.allow': 'approve_run'}[op],

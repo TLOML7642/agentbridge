@@ -49,7 +49,7 @@ export function rpc(broker, op, fields, signal) {
           // model-supplied fields. Offline is not an approval rejection.
           const codes = ['MAC_OFFLINE', 'EXECUTOR_UNKNOWN', ...(purpose === 'SERVICE_RPC'
             ? ['REMINDER_INTENT_REQUIRED', 'REMINDER_RECURRING_UNSUPPORTED', 'REMINDER_FOLLOWUP_CONFLICT']
-            : ['COMPUTER_TARGET_NOT_FOUND', 'COMPUTER_TARGET_DENIED', 'COMPUTER_TARGET_INVALID'])];
+            : ['COMPUTER_TARGET_NOT_FOUND', 'COMPUTER_TARGET_DENIED', 'COMPUTER_TARGET_INVALID', 'NOT_FOUND'])];
           const code = codes.includes(value?.code) ? value.code : purpose + '_DENIED';
           throw new Error(code);
         }

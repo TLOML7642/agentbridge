@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socketserver
 import sqlite3
@@ -278,7 +279,7 @@ class TaskRuntime:
                 self._event(db, row, 'approval', {key: value[key] for key in ('approval_id', 'state', 'tool', 'arguments', 'digest', 'expires')})
             return value
 
-    def submit(self, subject, delivery, tool, arguments):
+    def submit(self, subject, delivery, tool, arguments, *, expected=None):
         if not self._allowed(subject.get('project'), tool):
             raise AgentError('WRITES_DISABLED', '后台动作尚未启用')
         required(delivery, 128)
@@ -296,7 +297,7 @@ class TaskRuntime:
         with self.db() as db:
             old = db.execute('SELECT * FROM tasks WHERE origin=? AND delivery=?', (subject['attempt'], delivery)).fetchone()
             if old:
-                if old['digest'] != digest:
+                if old['digest'] != digest or any(old[k] != subject[k] for k in ('sender', 'channel', 'conversation', 'project')):
                     raise AgentError('DELIVERY_CONFLICT', '原调用已绑定其他动作')
                 return self._view(old, reused=True)
             if db.execute("SELECT count(*) FROM tasks WHERE state IN ('queued','running','awaiting_confirmation')").fetchone()[0] >= 32:
@@ -312,6 +313,8 @@ class TaskRuntime:
             try:
                 actual_arguments = prepare(cwd, tool, arguments, prefixes)
             except (OSError, ValueError, TypeError) as error:
+                if expected is not None:
+                    raise AgentError('PROJECT_CHANGED', '项目或运行配置已变化，请先核对；未重新申请') from None
                 if tool in COMPUTER_TOOLS:
                     problem = _computer_target_error(error)
                     if tool in ('computer_trash_file', 'computer_trash_files') and problem.code == 'COMPUTER_TARGET_INVALID':
@@ -319,6 +322,8 @@ class TaskRuntime:
                                          '目录、链接、重复文件或保护路径不允许，超限不会自动拆批。未登记动作') from None
                     raise problem from None
                 raise AgentError('INVALID_MESSAGE', '目标、命令或参数不在已审核范围，未登记动作') from None
+            if expected is not None and actual_arguments != expected:
+                raise AgentError('PROJECT_CHANGED', '项目或运行配置已变化，请先核对；未重新申请')
             identifier = uuid.uuid4().hex
             db.execute('INSERT INTO tasks(id,origin,delivery,sender,channel,conversation,project,cwd,device,inode,session,'
                        'tool,arguments,digest,state,result,created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, ?,?)',
@@ -332,9 +337,51 @@ class TaskRuntime:
 
     @staticmethod
     def _view(row, reused=False):
-        return {'ok': True, 'task_id': row['id'], 'state': row['state'], 'project': row['project'],
+        view = {'ok': True, 'task_id': row['id'], 'state': row['state'], 'project': row['project'],
                 'conversation': row['conversation'], 'tool': row['tool'], 'arguments': json.loads(row['arguments']),
                 'result': json.loads(row['result']) if row['result'] else None, 'reused': reused}
+        if (row['origin'] or '').startswith('renew:'):
+            view['renewed_from'] = row['origin'][6:]
+        return view
+
+    def renew(self, sender, channel, conversation, project, identifier, delivery):
+        """Only an explicit control may replace a proven expired preflight."""
+        required(delivery, 128)
+        if not isinstance(identifier, str) or not re.fullmatch('[a-f0-9]{32}', identifier):
+            raise AgentError('INVALID_MESSAGE', '请提供完整的后台任务号')
+        if not self.preflight or not self.can_computer():
+            raise AgentError('WRITES_DISABLED', 'PyCharm 续办尚未启用')
+        with self.lock:
+            with self.db() as db:
+                scope = (sender, channel, conversation, project)
+                row = db.execute('SELECT * FROM tasks WHERE id=? AND sender=? AND channel=? AND conversation=? AND project=?',
+                                 (identifier, *scope)).fetchone()
+                if row is None:
+                    raise AgentError('NOT_FOUND', '任务不存在或来源、会话、项目不匹配')
+                origin = 'renew:' + identifier
+                prior = db.execute("SELECT * FROM tasks WHERE sender=? AND channel=? AND delivery=? AND origin LIKE 'renew:%'",
+                                   (sender, channel, delivery)).fetchone()
+                if prior is not None and (prior['origin'] != origin or (prior['conversation'], prior['project']) != (conversation, project)):
+                    raise AgentError('DELIVERY_CONFLICT', '此投递已绑定其他续办')
+                if prior is None:
+                    prior = db.execute('SELECT * FROM tasks WHERE origin=?', (origin,)).fetchone()
+                if prior is not None:
+                    return self._view(prior, reused=True)
+                result = json.loads(row['result']) if row['result'] else {}
+                if (row['state'] != 'denied' or row['tool'] != 'computer_run_project'
+                        or result.get('reason') != 'approval_expired' or result.get('evidence') != 'tool_body_not_entered'
+                        or any(row[k] is not None for k in ('exec_pgid', 'exec_identity', 'exec_state'))):
+                    raise AgentError('APPROVAL_DENIED', '仅能续办已核实审批过期、未进入任何执行工具的 PyCharm 请求')
+                preflight = db.execute('SELECT approval FROM task_preflights WHERE task=?', (identifier,)).fetchone()
+            if preflight is None or self.approvals.inspect(*scope, preflight['approval'])['state'] != 'expired':
+                raise AgentError('APPROVAL_DENIED', '无法核实原审批过期，没有重新申请')
+            if self.workspace(project, row['tool']) != row['cwd'] or not self._unchanged(row):
+                raise AgentError('PROJECT_CHANGED', '项目或运行配置已变化，请先核对；未重新申请')
+            previous = json.loads(row['arguments'])
+            args = {key: value for key, value in previous.items() if key != 'binding'}
+            subject = dict(zip(('sender', 'channel', 'conversation', 'project'), scope),
+                           cwd=row['cwd'], attempt=origin)
+            return self.submit(subject, delivery, row['tool'], args, expected=previous)
 
     def _event(self, db, row, kind, body):
         db.execute('INSERT OR IGNORE INTO task_events(id,task,kind,sender,channel,conversation,project,body,created) '
@@ -364,7 +411,11 @@ class TaskRuntime:
                 rows = [row for row in rows if row['id'] == identifier]
                 if not rows:
                     raise AgentError('NOT_FOUND', '任务不存在或来源、会话、项目不匹配')
-                return self._view(rows[0])
+                successor = db.execute('SELECT id FROM tasks WHERE origin=?', ('renew:' + identifier,)).fetchone()
+                value = self._view(rows[0])
+                if successor:
+                    value['successor_task_id'] = successor['id']
+                return value
             return {'ok': True, 'tasks': [self._view(row) for row in rows]}
 
     def cancel(self, sender, channel, conversation, project, identifier, delivery):
@@ -432,7 +483,7 @@ class TaskRuntime:
         request['digest'] = fingerprint(request)
         value = self.approvals.request(row['id'], request)
         permission = None
-        if row['tool'] == 'computer_run_project':
+        if row['tool'] == 'computer_run_project' and not (row['origin'] or '').startswith('renew:'):
             import computer_permissions
             with self.approvals.db() as db:
                 permission = computer_permissions.matching(db, subject, request['arguments'])

@@ -246,7 +246,7 @@ class Main(star.Star):
                 try:
                     state, category, ret, errcode = await asyncio.wait_for(
                         self._reminder_adapter_result(row['channel'], Reminders.notification(row)), timeout=15)
-                except TimeoutError:
+                except (TimeoutError, asyncio.TimeoutError):
                     category = 'timeout'
                 finally:
                     elapsed = round((time.monotonic() - started) * 1000)
@@ -285,7 +285,7 @@ class Main(star.Star):
                 pass
         try:
             returned = await self._send_notification(channel, content)
-        except TimeoutError:
+        except (TimeoutError, asyncio.TimeoutError):
             raise
         except Exception:
             returned = None
@@ -596,10 +596,8 @@ class Main(star.Star):
             arguments = body['arguments']
             if not details and body['tool'] == 'computer_run_project':
                 return ('运行 PyCharm：' + cls._trash_display_path(arguments['project']) + ' / '
-                        + cls._trash_display_path(arguments['configuration']) + '。\n回复「同意」或「拒绝」，审批签发后四分钟失效。'
-                        + '\n长期允许不是沙箱：后续代码以 Mac 账号权限运行，可写文件、联网；修改代码不会撤销授权，'
-                          '配置或解释器变化需重新确认。确需授权请回复「以后允许此配置运行」。'
-                        + '\n取消或查看详情，请单独发送对应一行：\n/agent task-cancel ' + event['task']
+                        + cls._trash_display_path(arguments['configuration']) + '。\n回复「同意」仅授权本次，或回复「拒绝」。四分钟内有效。'
+                        + '\n查看本次审批详情：'
                         + '\n/agent approvals ' + body['approval_id'])
             if not details and body['tool'] in ('computer_trash_file', 'computer_trash_files'):
                 paths = ([arguments['path']] if body['tool'] == 'computer_trash_file'
@@ -631,7 +629,8 @@ class Main(star.Star):
             if body['tool'] == 'computer_run_project':
                 risk += ('\n如明确选择“以后允许此配置运行”：后续代码继承当前Mac账号权限，可能写文件或访问网络，'
                          '不是沙箱；日常代码修改不撤销授权，配置或解释器变化需重新确认。'
-                         '\n长期允许请回复“以后允许此配置运行”，或发送 /agent computer allow ' + body['approval_id'])
+                         '\n核对以上风险后，可单独回复“以后允许此配置运行”，或单独发送：\n/agent computer allow ' + body['approval_id']
+                         + '\n取消这项任务：\n/agent task-cancel ' + event['task'])
             return (prefix + risk + '\n实际动作需要确认，四分钟内仅授权本次调用。\n工具：' + body['tool']
                     + '\n参数：' + json.dumps(visible, ensure_ascii=False)
                     + '\n动作摘要：' + body['digest'] + '\n审批ID：' + body['approval_id']
@@ -655,7 +654,7 @@ class Main(star.Star):
         if result.get('evidence') == 'application_open_request_only':
             return '已向 PyCharm 请求打开项目“' + result.get('project', '') + '”，尚未运行项目。'
         if result.get('evidence') == 'pycharm_exact_run_menu_requested':
-            return ('已向 PyCharm 的“' + result.get('project', '') + '”项目发起运行“'
+            return ((prefix if details else '') + '已向 PyCharm 的“' + result.get('project', '') + '”项目发起运行“'
                     + result.get('configuration', '') + '”；尚未验证程序运行结果。')
         if result.get('evidence') == 'pycharm_run_not_confirmed':
             if result.get('ui_code') == 'UI_BLOCKED':
@@ -690,7 +689,14 @@ class Main(star.Star):
                            'approval_not_consumed': '授权未消费，未进入实际动作',
                            'boundary_denied': '执行边界未放行，未进入实际动作'}.get(result.get('reason'), description)
         evidence = {key: result[key] for key in ('evidence', 'path', 'sha256', 'exit_code') if key in result}
-        return prefix + description + ('\n' + json.dumps(evidence, ensure_ascii=False) if evidence else '')
+        successor = body.get('successor_task_id')
+        renewal = ''
+        if details and isinstance(successor, str) and re.fullmatch('[a-f0-9]{32}', successor):
+            renewal = '\n续办任务：/agent tasks ' + successor
+        elif (details and body.get('tool') == 'computer_run_project' and state == 'denied'
+              and result.get('reason') == 'approval_expired' and result.get('evidence') == 'tool_body_not_entered'):
+            renewal = '\n如需重新申请审批，单独发送：\n/agent task-renew ' + event['task']
+        return prefix + description + ('\n' + json.dumps(evidence, ensure_ascii=False) if evidence else '') + renewal
 
     async def _agent_short_decision(self, event, text):
         if not AGENT_TASKS or text not in ('同意', '确认', '确定', '拒绝', '以后允许此配置运行'):
@@ -717,32 +723,37 @@ class Main(star.Star):
         approval = pending[0]
         prompt = shown.get(approval.get('approval_id'))
         subject = approval.get('subject') or {}
+        remember = text == '以后允许此配置运行'
         with self._agent_db() as db:
             context = db.execute('SELECT shown_event FROM agent_confirmation_context WHERE sender=? AND channel=?',
                                  (sender, channel)).fetchone()
-        if (not prompt or prompt.get('conversation') != subject.get('conversation')
-                or not context or context['shown_event'] != prompt.get('id')
-                or prompt.get('project') != subject.get('project') or prompt.get('sender') != sender
-                or prompt.get('task') != subject.get('attempt')
-                or prompt.get('channel') != channel or subject.get('sender') != sender or subject.get('channel') != channel
-                or prompt['body'].get('digest') != approval.get('digest')
-                or prompt['body'].get('arguments') != approval.get('arguments')
+        detail_key = 'detail:' + approval.get('approval_id', '')
+        shown_detail = bool(context and context['shown_event'] == detail_key
+                            and approval.get('tool') == 'computer_run_project' and approval.get('details_shown') is True)
+        if remember and not shown_detail:
+            await self._agent_local(event, '请先查看本次审批详情与完整长期授权风险，再单独决定。没有执行。\n/agent approvals '
+                                    + approval.get('approval_id', ''))
+            return True
+        shown_short = bool(prompt and prompt.get('conversation') == subject.get('conversation')
+                and context and context['shown_event'] == prompt.get('id')
+                and prompt.get('project') == subject.get('project') and prompt.get('sender') == sender
+                and prompt.get('task') == subject.get('attempt') and prompt.get('channel') == channel
+                and prompt['body'].get('digest') == approval.get('digest')
+                and prompt['body'].get('arguments') == approval.get('arguments'))
+        if (not (shown_detail or shown_short) or subject.get('sender') != sender or subject.get('channel') != channel
                 or type(approval.get('expires')) not in (int, float) or approval['expires'] <= time.time()):
             await self._agent_local(event, '没有匹配到已发送且仍有效的操作确认，没有执行。请先查看原操作详情。')
             return True
         delivery, _ = self._agent_delivery(event, text, 'agent-control')
         with self._agent_db() as db:
             claim = db.execute("UPDATE agent_confirmation_context SET delivery=? WHERE sender=? AND channel=? "
-                               "AND shown_event=? AND delivery IN ('',?)", (delivery, sender, channel, prompt['id'], delivery))
+                               "AND shown_event=? AND delivery IN ('',?)",
+                               (delivery, sender, channel, detail_key if shown_detail else prompt['id'], delivery))
             claimed = claim.rowcount == 1
         if not claimed:
             await self._agent_local(event, '这项操作已有确认正在处理，没有重复提交。')
             return True
         allow = text != '拒绝'
-        remember = text == '以后允许此配置运行'
-        if remember and approval.get('tool') != 'computer_run_project':
-            await self._agent_local(event, '长期授权只适用于已展示风险说明的PyCharm运行配置，没有执行。')
-            return True
         status, result = await self._control(event, {'op': 'agent.computer.allow' if remember else 'agent.approve' if allow else 'agent.deny',
             'approval_id': approval['approval_id'], 'delivery_id': delivery})
         if status == 200 and result.get('ok') is True:
@@ -835,7 +846,7 @@ class Main(star.Star):
                                "WHERE sender=? AND channel=? AND epoch=?",
                                (event['id'] if event['kind'] == 'approval' else '', row['sender'], row['channel'], epoch))
 
-    async def _agent_local(self, event, text, terminal=None):
+    async def _agent_local(self, event, text, terminal=None, strict_api=False):
         sender, channel = str(event.get_sender_id()), event.unified_msg_origin
         if not self._agent_allowed(sender, channel):
             return
@@ -856,8 +867,11 @@ class Main(star.Star):
         state = 'blocked'
         if self._agent_allowed(sender, channel):
             try:
-                returned = await asyncio.wait_for(self._send_notification(channel, str(text)), timeout=15)
-                state = 'api_returned' if returned else 'unknown'
+                if strict_api:
+                    state, _, _, _ = await asyncio.wait_for(self._reminder_adapter_result(channel, str(text)), timeout=15)
+                else:
+                    returned = await asyncio.wait_for(self._send_notification(channel, str(text)), timeout=15)
+                    state = 'api_returned' if returned else 'unknown'
             except BaseException as exc:
                 with self._agent_db() as db:
                     db.execute("UPDATE agent_outbox SET state='unknown' WHERE sender=? AND channel=? AND delivery=?", key)
@@ -866,6 +880,25 @@ class Main(star.Star):
                 return
         with self._agent_db() as db:
             db.execute('UPDATE agent_outbox SET state=? WHERE sender=? AND channel=? AND delivery=?', (state, *key))
+        return state
+
+    async def _send_run_risk_details(self, event, data, text):
+        sender, channel = str(event.get_sender_id()), event.unified_msg_origin
+        subject = data['subject']
+        if (subject.get('sender') != sender or subject.get('channel') != channel or len(text.encode()) > 2400
+                or type(data.get('expires')) not in (int, float) or data['expires'] <= time.time()):
+            await self._agent_local(event, '无法完整核对或展示长期风险，不接受长期授权。')
+            return
+        with self._agent_db() as db:
+            found = db.execute('SELECT epoch FROM agent_confirmation_context WHERE sender=? AND channel=?', (sender, channel)).fetchone()
+        if not found or await self._agent_local(event, text, strict_api=True) != 'api_returned':
+            return
+        status, result = await self._control(event, {'op': 'agent.approval.details-shown', 'approval_id': data['approval_id'],
+                                                    'digest': data['digest']})
+        if status == 200 and result.get('ok') is True:
+            with self._agent_db() as db:
+                db.execute("UPDATE agent_confirmation_context SET shown_event=?,delivery='' WHERE sender=? AND channel=? AND epoch=?",
+                           ('detail:' + data['approval_id'], sender, channel, found['epoch']))
 
     @filter.regex(r'(?s)^.*$', priority=100)
     async def agent_message(self, event: AstrMessageEvent):
@@ -1004,7 +1037,26 @@ class Main(star.Star):
                     status, data = await self._control(event, {'op': 'agent.cancel', 'message_id': parts[2], 'delivery_id': delivery})
                 elif parts[:2] in (['/agent', 'tasks'], ['/agent', 'approvals']) and len(parts) <= 3:
                     field = 'task_id' if parts[1] == 'tasks' else 'approval_id'
+                    if field == 'task_id' and len(parts) == 3 and not re.fullmatch('[a-f0-9]{32}', parts[2]):
+                        await self._agent_local(event, '请使用完整后台任务号，不使用提醒的请求编号。')
+                        return
                     status, data = await self._control(event, {'op': 'agent.' + parts[1], **({field: parts[2]} if len(parts) == 3 else {})})
+                elif parts[:2] == ['/agent', 'task-renew']:
+                    match = re.fullmatch(r'/agent task-renew ([a-f0-9]{32})', text)
+                    if not AGENT_TASKS or not match:
+                        await self._agent_local(event, '续办须单独发送 /agent task-renew <完整后台任务号>；仅限已核实过期且未执行的 PyCharm 请求。')
+                        return
+                    delivery, _ = self._agent_delivery(event, text, 'agent-control')
+                    status, data = await self._control(event, {'op': 'agent.task.renew', 'task_id': match[1], 'delivery_id': delivery})
+                    if status == 200 and data.get('ok') is True and data.get('renewed_from') == match[1]:
+                        await self._agent_local(event, '续办任务已登记；不会复活旧审批，须通过新任务的独立审批。\n/agent tasks ' + data['task_id'])
+                    elif data.get('code') == 'PROJECT_CHANGED':
+                        await self._agent_local(event, '项目或运行配置已变化。请先核对目标和配置；这次没有重新申请。')
+                    elif data.get('code') in ('APPROVAL_DENIED', 'NOT_FOUND', 'WRITES_DISABLED'):
+                        await self._agent_local(event, '未核实为当前会话内已过期且从未启动的 PyCharm 请求，没有重新申请。')
+                    else:
+                        await self._agent_local(event, '目前查不实续办结果，不会自动重试。请查询原任务。\n/agent tasks ' + match[1])
+                    return
                 elif parts[:2] == ['/agent', 'task-cancel'] and (len(parts) != 3 or re.search('[<>《》〈〉＠@]', parts[2])):
                     await self._agent_local(event, '取消请只复制确认卡上的完整命令，不要加尖括号、项目名或审批编号。')
                     return
@@ -1023,7 +1075,14 @@ class Main(star.Star):
                                             + ('后台：/agent tasks [ID]；/agent task-cancel <ID>；/agent approvals [ID]；/agent approve <ID>；/agent deny <ID>。'
                                                if AGENT_TASKS else '当前后台动作未启用。'))
                     return
-                if data.get('permissions') is not None:
+                if parts[:2] == ['/agent', 'tasks'] and (status != 200 or data.get('ok') is not True):
+                    if data.get('code') == 'NOT_FOUND':
+                        reply = '当前来源、项目或会话中没有找到对应任务。'
+                    else:
+                        reply = '目前查不实 Mac 的任务状态；没有据此判断是否存在或执行。'
+                elif parts[:3] == ['/agent', 'computer', 'allow'] and data.get('code') == 'APPROVAL_DENIED':
+                    reply = '长期授权未受理。请先查看本次待审批任务的完整风险，再单独决定；没有执行。'
+                elif data.get('permissions') is not None:
                     reply = '\n'.join(item['permission_id'] + ' ' + item['project_path'] + ' / ' + item['configuration']
                                       for item in data['permissions']) or '当前来源没有长期运行授权。'
                     reply += '\n' + data.get('warning', '')
@@ -1045,6 +1104,10 @@ class Main(star.Star):
                                                   'conversation': data['subject']['conversation'], 'kind': 'approval', 'body': data}, details=True)
                     if data['state'] != 'pending':
                         reply = f"审批 {data['approval_id']}：{data['state']}，仅限该动作；执行结果请查 /agent tasks {data['subject']['attempt']}。"
+                    elif (status == 200 and data.get('ok') is True and len(parts) == 3 and parts[:2] == ['/agent', 'approvals']
+                          and parts[2] == data['approval_id'] and data['tool'] == 'computer_run_project'):
+                        await self._send_run_risk_details(event, data, reply)
+                        return
                     if status == 200 and parts[:2] == ['/agent', 'deny']:
                         terminal = self._denial_notice_key(data, sender, channel, parts[2])
                         if terminal:

@@ -67,11 +67,16 @@ class Preflight(unittest.TestCase):
         return self.runtime.submit(self.subject, uuid.uuid4().hex, tool, args or {'path': 'file.txt'})
 
     def approve(self, identifier, remember=False):
-        self.wait(identifier, 'awaiting_confirmation')
-        values = self.runtime.approvals.inspect('owner', 'private', 'original', 'assistant')['approvals']
-        approval = next(value for value in values if value['subject']['attempt'] == identifier)
+        approval = self.approval(identifier)
+        if remember:
+            self.runtime.approvals.mark_details('owner', 'private', 'original', 'assistant', approval['approval_id'], approval['digest'])
         return self.runtime.decide('owner', 'private', 'original', 'assistant', approval['approval_id'],
                                    uuid.uuid4().hex, True, remember)
+
+    def approval(self, identifier):
+        self.wait(identifier, 'awaiting_confirmation')
+        values = self.runtime.approvals.inspect('owner', 'private', 'original', 'assistant')['approvals']
+        return next(value for value in values if value['subject']['attempt'] == identifier)
 
     @contextmanager
     def native_trash_fixture(self, fail_name=None):
@@ -269,6 +274,73 @@ runpy.run_path({str(source / 'agent_actions.py')!r}, run_name='__main__')
                         '<option name="SDK_HOME" value="' + sys.executable + '"/></configuration></component>')
         (self.root / 'project/demo/main.py').write_text('print("synthetic")')
         return file
+
+    def expire_run(self):
+        task = self.submit('computer_run_project', {'project': 'demo', 'configuration': 'demo'})['task_id']
+        approval = self.approval(task)
+        with self.runtime.approvals.db() as db:
+            db.execute('UPDATE approvals SET expires=? WHERE id=?', (time.time() - 1, approval['approval_id']))
+        self.runtime.wake.set()
+        terminal = self.wait(task, 'denied')
+        self.assertEqual(terminal['result']['reason'], 'approval_expired')
+        self.assertEqual(terminal['result']['evidence'], 'tool_body_not_entered')
+        return task, approval
+
+    def test_long_permission_requires_task_specific_details_and_one_time_is_not_long(self):
+        self.configuration()
+        scope = ('owner', 'private', 'original', 'assistant')
+        task = self.submit('computer_run_project', {'project': 'demo', 'configuration': 'demo'})['task_id']
+        approval = self.approval(task)
+        identifier = approval['approval_id']
+        with self.assertRaisesRegex(AgentError, '完整'):
+            self.runtime.decide(*scope, identifier, 'not-shown', True, remember=True)
+        with self.assertRaises(AgentError):
+            self.runtime.approvals.mark_details('owner', 'private', 'other', 'assistant', identifier, approval['digest'])
+        with self.assertRaises(AgentError):
+            self.runtime.approvals.mark_details(*scope, identifier, 'wrong-digest')
+        self.runtime.approvals.mark_details(*scope, identifier, approval['digest'])
+        self.runtime.decide(*scope, identifier, 'regular-allow', True)
+        self.wait(task, 'verified')
+        self.assertEqual(self.runtime.permissions('owner', 'private')['permissions'], [])
+        self.assertEqual(len(self.calls), 1)
+
+    def test_expired_run_renewal_is_fresh_user_approval_and_single_execution(self):
+        self.configuration()
+        scope = ('owner', 'private', 'original', 'assistant')
+        original, approval = self.expire_run()
+        with self.assertRaisesRegex(AgentError, '不匹配'):
+            self.runtime.renew('owner', 'private', 'other', 'assistant', original, 'cross-scope')
+        result = self.runtime.renew(*scope, original, 'renew-one')
+        replacement = result['task_id']
+        self.assertNotEqual(original, replacement)
+        self.assertEqual(result['renewed_from'], original)
+        self.assertEqual(self.runtime.renew(*scope, original, 'renew-one')['task_id'], replacement)
+        self.assertEqual(self.runtime.renew(*scope, original, 'new-delivery-no-second-task')['task_id'], replacement)
+        self.assertEqual(self.runtime.inspect(*scope, original)['successor_task_id'], replacement)
+        self.assertEqual(self.runtime.approvals.inspect(*scope, approval['approval_id'])['state'], 'expired')
+        fresh = self.approval(replacement)
+        self.assertFalse(fresh['details_shown'])
+        self.assertNotEqual(fresh['approval_id'], approval['approval_id'])
+        self.assertEqual(self.calls, [])
+        self.approve(replacement)
+        self.wait(replacement, 'verified')
+        self.assertEqual([row['id'] for row in self.calls], [replacement])
+
+    def test_expired_renewal_refuses_changed_configuration_and_explicit_denial(self):
+        file = self.configuration()
+        scope = ('owner', 'private', 'original', 'assistant')
+        original, _ = self.expire_run()
+        file.write_text(file.read_text().replace('</configuration>', '<option name="ENV" value="changed"/></configuration>'))
+        with self.assertRaisesRegex(AgentError, '配置已变化'):
+            self.runtime.renew(*scope, original, 'changed')
+        other = self.submit('computer_run_project', {'project': 'demo', 'configuration': 'demo'})['task_id']
+        approval = self.approval(other)
+        self.runtime.decide(*scope, approval['approval_id'], 'deny', False)
+        self.wait(other, 'denied')
+        with self.assertRaisesRegex(AgentError, '已核实审批过期'):
+            self.runtime.renew(*scope, other, 'denied')
+        self.assertEqual(self.calls, [])
+        self.assertEqual(len(self.runtime.inspect(*scope)['tasks']), 2)
 
     def test_persistent_run_grant_survives_restart_and_code_change_but_not_config_change(self):
         file = self.configuration()

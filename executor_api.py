@@ -8,12 +8,12 @@ import agent_reads
 FIELDS = {
     'health': set(), 'read': {'operation', 'value', 'range'},
     'submit': {'call_id', 'tool', 'arguments'},
-    'tasks': {'task_id'}, 'cancel': {'task_id', 'delivery_id'},
+    'tasks': {'task_id'}, 'cancel': {'task_id', 'delivery_id'}, 'renew': {'task_id', 'delivery_id'},
     'approvals': {'approval_id'}, 'approve': {'approval_id', 'delivery_id'},
     'deny': {'approval_id', 'delivery_id'}, 'events': {'after'},
     'computer_inspect': {'operation', 'value'},
     'permissions': set(), 'revoke_permission': {'permission_id', 'delivery_id'},
-    'approve_run': {'approval_id', 'delivery_id'},
+    'approve_run': {'approval_id', 'delivery_id'}, 'details_shown': {'approval_id', 'digest'},
 }
 
 
@@ -64,6 +64,10 @@ def dispatch(app, payload, senders, channels):
         return tasks.inspect(*args, payload['task_id'])
     if op == 'cancel':
         return tasks.cancel(*args, payload['task_id'], payload['delivery_id'])
+    if op == 'renew':
+        return tasks.renew(*args, payload['task_id'], payload['delivery_id'])
+    if op == 'details_shown':
+        return tasks.approvals.mark_details(*args, payload['approval_id'], payload['digest'])
     if op == 'events':
         return tasks.events(*args, after=int(payload['after']))
     if op == 'approvals':

@@ -178,6 +178,7 @@ CONTROL_FIELDS = {
     'agent.personality.set': {'value', 'memory_id', 'delivery_id'},
     'agent.personality.forget': {'memory_id', 'delivery_id'},
     "agent.tasks": {"task_id"}, "agent.task.cancel": {"task_id", "delivery_id"},
+    "agent.task.renew": {"task_id", "delivery_id"}, "agent.approval.details-shown": {"approval_id", "digest"},
     "agent.approvals": {"approval_id"}, "agent.approve": {"approval_id", "delivery_id"},
     "agent.deny": {"approval_id", "delivery_id"}, "agent.events": {"after"},
     "agent.service.requests": set(), "agent.service.resolve": {"request_id", "result"},
