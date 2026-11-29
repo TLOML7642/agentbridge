@@ -963,6 +963,95 @@ class MobileConfirmation(unittest.TestCase):
 
 
 class ComputerTransport(unittest.TestCase):
+    def test_host_requires_current_action_and_exact_target_before_submission(self):
+        from assistant_executor import Executor
+        with tempfile.TemporaryDirectory(prefix='intent-', dir='/private/tmp') as scratch:
+            projects = types.SimpleNamespace(target=lambda _: 'unavailable')
+            executor = Executor(Path(scratch), 'http://127.0.0.1:12345', 'synthetic-secret', projects, computer_enabled=True)
+            self.addCleanup(executor.close)
+            subject = dict(sender='owner', channel='private', project='assistant', conversation='original', attempt='turn')
+            args = {'project': 'demo', 'configuration': 'synthetic-run'}
+            executor.call = mock.Mock(return_value={'ok': True, 'state': 'queued'})
+            for text in ('检查一下之前的测试是不是有问题', '你再试一下吧', '查看 demo 的 synthetic-run 配置',
+                         '运行 demo 项目的 PyCharm 配置 wrong', '不要运行 demo 项目的 synthetic-run 配置',
+                         '“运行 demo 项目的 PyCharm 配置 synthetic-run”是示例', '运行 demo 项目'):
+                cap = executor.issue('chat', subject, direct_text=text)['capability']
+                for tool, options in (('computer_run_project', args), ('computer_open_project', {'project': 'demo'}),
+                                      ('computer_trash_file', {'path': '~/Pictures/synthetic.txt'}),
+                                      ('computer_resize_image', {'source': 'a.png', 'destination': 'b.png', 'max_pixels': '800'})):
+                    with self.subTest(text=text, tool=tool), self.assertRaises(AgentError) as error:
+                        executor.rpc(dict(capability=cap, op='submit', call_id='guess', tool=tool, arguments=options))
+                    self.assertEqual(error.exception.code, 'COMPUTER_INTENT_REQUIRED')
+            executor.call.assert_not_called()
+            for text in ('运行 Mac 上 demo 项目的 PyCharm 配置 synthetic-run',
+                         '麻烦帮我用 PyCharm 跑一下 demo 项目的 synthetic-run 配置。',
+                         '把 demo 的 synthetic-run 配置在 PyCharm 里跑一遍'):
+                with self.subTest(text=text):
+                    cap = executor.issue('chat', subject, direct_text=text)['capability']
+                    payload = dict(capability=cap, op='submit', call_id='run', tool='computer_run_project', arguments=args)
+                    self.assertEqual(executor.rpc(payload)['state'], 'queued')
+                    executor.call.assert_called_with(subject, 'submit', {k: payload[k] for k in ('call_id', 'tool', 'arguments')})
+            self.assertEqual(executor.call.call_count, 3)
+
+    def test_native_check_only_cannot_queue_reminder_or_computer_run(self):
+        from agent_runtime import AgentRuntime, NativeExecutor
+        from agent_services import ServiceQueue
+        from assistant_executor import Executor
+        from process_supervisor import run_task, redact
+        node, packages = [os.environ.get(name) for name in ('AGENTBRIDGE_TEST_NATIVE_NODE', 'AGENTBRIDGE_TEST_NATIVE_PACKAGES')]
+        if not node or not packages:
+            self.skipTest('explicit pinned native test runtime required')
+        with tempfile.TemporaryDirectory(prefix='intent-', dir='/private/tmp') as scratch, contextlib.ExitStack() as stack:
+            root = Path(scratch).resolve()
+            workspace = root / 'work'
+            workspace.mkdir()
+            services = ServiceQueue(root / 'svc')
+            stack.callback(services.close)
+            executor = Executor(root / 'mac', 'http://127.0.0.1:12345', 'synthetic-secret',
+                                types.SimpleNamespace(target=lambda _: 'unavailable'), computer_enabled=True)
+            stack.callback(executor.close)
+            executor.call = mock.Mock(return_value={'ok': True, 'state': 'queued', 'task_id': 'a'*32})
+            run = {'name': 'computer_run_project', 'arguments': {'project': 'demo', 'configuration': 'synthetic-run'}}
+            calls = [
+                {'name': 'computer_configurations', 'arguments': {'project': 'demo'}},
+                {'name': 'reminder_set', 'arguments': {'due_at': '2028-01-01T21:35:00+08:00', 'content': 'synthetic only'}},
+                run,
+            ]
+
+            def synthetic(command, **kwargs):
+                request = Path(command[-1])
+                payload = json.loads(request.read_text())
+                payload.update(synthetic=True, syntheticTools=[run] if payload['resume'] else calls)
+                request.write_text(json.dumps(payload))
+                return run_task([*command[:2], 'AGENTBRIDGE_AGENT_PACKAGES=' + packages, node, *command[3:]], **kwargs)
+
+            native = NativeExecutor(root / 'agent', synthetic, redact, services=services, remote=executor, file_reads=False)
+            runtime = AgentRuntime(root / 'agent', native, lambda _: str(workspace))
+            stack.callback(runtime.close)
+
+            def turn(delivery, text):
+                admitted = runtime.submit('owner', 'private', delivery, text, 'assistant')
+                deadline = time.monotonic() + 12
+                while time.monotonic() < deadline:
+                    result = runtime.control('owner', 'private', 'agent.status', 'assistant', admitted['message_id'])
+                    if result['state'] not in ('queued', 'running'):
+                        break
+                    time.sleep(.02)
+                self.assertEqual(result['state'], 'done')
+                return result
+
+            result = turn('inspect-only', '你看看之前做的测试是不是有问题，我想先检查一下。')
+            self.assertIn('COMPUTER_INTENT_REQUIRED', result['reply'])
+            self.assertEqual([call.args[1] for call in executor.call.call_args_list], ['computer_inspect'])
+            with executor.db() as db:
+                self.assertEqual(db.execute('SELECT count(*) FROM chat_submissions').fetchone()[0], 0)
+            with services.db() as db:
+                self.assertEqual(db.execute('SELECT count(*) FROM service_requests').fetchone()[0], 0)
+            session, = (root / 'agent/native/sessions').glob('*/' + result['session_id'] + '/session.jsonl')
+            self.assertIn('REMINDER_INTENT_REQUIRED', session.read_text())
+            explicit = turn('explicit-synthetic-run', '请帮我用 PyCharm 跑一下 demo 项目的 synthetic-run 配置')
+            self.assertIn('queued', explicit['reply'])
+            self.assertEqual([call.args[1] for call in executor.call.call_args_list], ['computer_inspect', 'submit'])
     def test_task_lookup_uses_only_bound_scope_and_never_mutates(self):
         from assistant_executor import Executor
         with tempfile.TemporaryDirectory(prefix='computer-status-') as scratch:
@@ -1110,7 +1199,7 @@ catch(error){process.stdout.write(error.message);}
             executor = Executor(root, 'http://127.0.0.1:12345', 'synthetic-secret', projects, computer_enabled=True)
             self.addCleanup(executor.close)
             subject = {'sender': 'owner', 'channel': 'private', 'project': 'assistant', 'conversation': 'original', 'attempt': 'turn'}
-            broker = executor.issue('chat', subject)
+            broker = executor.issue('chat', subject, direct_text='打开 PyCharm demo 项目')
             executor.call = mock.Mock(return_value={'ok': True, 'task_id': 'synthetic-only'})
             payload = {'capability': broker['capability'], 'op': 'submit', 'call_id': 'call-one',
                        'tool': 'computer_open_project', 'arguments': {'project': 'demo'}}
