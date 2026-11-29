@@ -58,6 +58,8 @@ class Reminders:
                 CREATE INDEX IF NOT EXISTS reminder_due ON reminders(state,due);
                 CREATE TABLE IF NOT EXISTS reminder_requests(
                   id TEXT PRIMARY KEY,digest TEXT,result TEXT);
+                CREATE TABLE IF NOT EXISTS reminder_send_evidence(
+                  id TEXT PRIMARY KEY,elapsed_ms INTEGER,ret INTEGER,errcode INTEGER,category TEXT NOT NULL);
             ''')
 
     @contextmanager
@@ -83,6 +85,8 @@ class Reminders:
         try:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with self.db() as db:
+                db.execute("INSERT OR IGNORE INTO reminder_send_evidence(id,category) "
+                           "SELECT id,'sender_restarted' FROM reminders WHERE state='sending'")
                 db.execute("UPDATE reminders SET state='unknown',ended=? WHERE state='sending'", (self.clock(),))
         except BaseException:
             lease.close()
@@ -110,10 +114,13 @@ class Reminders:
         return row
 
     @staticmethod
-    def view(row):
+    def view(row, db=None):
+        evidence = db.execute('SELECT elapsed_ms,ret,errcode,category FROM reminder_send_evidence WHERE id=?',
+                              (row['id'],)).fetchone() if db is not None else None
         return {key: row[key] for key in ('id', 'state', 'content', 'due', 'timezone', 'expires', 'target', 'version')} | {
             'absolute_time': datetime.fromtimestamp(row['due'], ZoneInfo(row['timezone'])).isoformat(),
-            'delivery_evidence': 'send_api_returned_not_phone_receipt' if row['state'] == 'api_returned' else row['state']}
+            'delivery_evidence': 'send_api_returned_not_phone_receipt' if row['state'] == 'api_returned' else row['state'],
+            'dispatch': (dict(evidence) if evidence else {}) | {'claimed_at': row['claimed']} if row['claimed'] is not None else None}
 
     def request(self, sender, channel, request_id, tool, arguments):
         if (not sender or not channel or not isinstance(request_id, str) or not 1 <= len(request_id) <= 128
@@ -209,12 +216,12 @@ class Reminders:
                     'message': '仅创建服务意图草稿，尚未生效。请核对绝对时间、时区、内容后单独发送：\n/agent remind confirm ' + identifier}
         row = self._row(db, sender, channel, args['reminder_id'])
         if tool == 'reminder_get':
-            return {'reminder': self.view(row)}
+            return {'reminder': self.view(row, db)}
         if tool == 'reminder_cancel':
             if row['state'] in ('draft', 'active'):
                 db.execute("UPDATE reminders SET state='cancelled',ended=?,version=version+1 WHERE id=?", (now, row['id']))
                 message = '提醒已取消，不会发送。'
-            elif row['state'] in ('sending', 'unknown', 'api_returned'):
+            elif row['state'] in ('sending', 'unknown', 'api_returned', 'api_error'):
                 message = '可能已经发送，无法保证撤回或取消；不会盲目补发。API 返回不等于手机收到。'
             else:
                 message = '提醒状态：' + row['state'] + '。没有重新启用。'
@@ -252,11 +259,17 @@ class Reminders:
             db.execute("UPDATE reminders SET state='sending',claimed=?,version=version+1 WHERE id=? AND state='active'", (now, row['id']))
             return dict(row) | {'late_seconds': max(0, int(now - row['due']))}
 
-    def finish(self, identifier, state):
-        if state not in ('unknown', 'api_returned', 'blocked'):
+    def finish(self, identifier, state, elapsed_ms=None, ret=None, errcode=None, category='unknown'):
+        if state not in ('unknown', 'api_returned', 'api_error', 'blocked'):
             raise ValueError('invalid send evidence')
+        if category not in ('unknown', 'interface_error', 'timeout', 'source_blocked', 'unstructured', 'api_success'):
+            raise ValueError('invalid send category')
+        codes = tuple(value if type(value) is int and -(2 ** 31) <= value < 2 ** 31 else None for value in (ret, errcode))
         with self.db() as db:
-            db.execute("UPDATE reminders SET state=?,ended=? WHERE id=? AND state='sending'", (state, self.clock(), identifier))
+            updated = db.execute("UPDATE reminders SET state=?,ended=? WHERE id=? AND state='sending'", (state, self.clock(), identifier))
+            if updated.rowcount:
+                db.execute('INSERT INTO reminder_send_evidence VALUES (?,?,?,?,?)',
+                           (identifier, elapsed_ms, *codes, category))
 
     @staticmethod
     def notification(row):

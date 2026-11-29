@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sqlite3
 import re
+import threading
 import time
 import uuid
 
@@ -235,16 +236,70 @@ class Main(star.Star):
                    'AND latest.channel=e.channel AND latest.delivery=e.delivery)', (time.time(),))
 
     async def _send_reminder(self, row):
-        state = 'blocked'
+        state, category = 'blocked', 'source_blocked'
+        elapsed, ret, errcode = None, None, None
         try:
             if self._agent_allowed(row['sender'], row['channel']):
-                state = 'unknown'
-                returned = await asyncio.wait_for(self._send_notification(row['channel'], Reminders.notification(row)), timeout=15)
-                state = 'api_returned' if returned else 'unknown'
-        except Exception:
-            state = 'unknown'
+                started = time.monotonic()
+                state, category = 'unknown', 'unknown'
+                try:
+                    state, category, ret, errcode = await asyncio.wait_for(
+                        self._reminder_adapter_result(row['channel'], Reminders.notification(row)), timeout=15)
+                except TimeoutError:
+                    category = 'timeout'
+                finally:
+                    elapsed = round((time.monotonic() - started) * 1000)
         finally:
-            self._reminders().finish(row['id'], state)
+            self._reminders().finish(row['id'], state, elapsed, ret, errcode, category)
+
+    async def _reminder_adapter_result(self, channel, content):
+        # AstrBot Context's bool normally only proves platform dispatch.
+        # The audited Weixin OC implementation raises on a failed plain-text
+        # segment. Keep other bool results unknown; never log raw responses.
+        adapter_module = 'astrbot.core.platform.sources.weixin_oc.weixin_oc_adapter'
+        platforms = getattr(getattr(self.context, 'platform_manager', None), 'platform_insts', ())
+        platform = next((item for item in platforms if item.meta().id == channel.split(':', 1)[0]), None)
+        known = platform is not None and type(platform).__module__ == adapter_module and type(platform).__name__ == 'WeixinOCAdapter'
+        codes = []
+        logger = sink = None
+        if known:
+            try:
+                from astrbot import logger
+                task = asyncio.current_task()
+                thread = threading.get_ident()
+
+                def exact_record(record):
+                    return (threading.get_ident() == thread and record['name'] == adapter_module
+                            and record['function'] == '_send_items_to_session'
+                            and asyncio.current_task() is task)
+
+                def capture(message):
+                    parsed = re.fullmatch(r'weixin_oc\([^\n]*\): sendmessage failed for [^\n]*: ret=(-?\d{1,10}), '
+                                          r'errcode=(-?\d{1,10}), errmsg=[\s\S]*', message.record['message'])
+                    if parsed:
+                        codes.append(tuple(map(int, parsed.groups())))
+
+                sink = logger.add(capture, filter=exact_record, level='WARNING', format='', enqueue=False)
+            except (ImportError, AttributeError, TypeError, ValueError):
+                pass
+        try:
+            returned = await self._send_notification(channel, content)
+        except TimeoutError:
+            raise
+        except Exception:
+            returned = None
+        finally:
+            if sink is not None:
+                logger.remove(sink)
+        if isinstance(returned, dict):
+            ret, errcode = returned.get('ret'), returned.get('errcode')
+            if all(type(value) is int and -(2 ** 31) <= value < 2 ** 31 for value in (ret, errcode)):
+                return ('api_error', 'interface_error', ret, errcode) if ret or errcode else ('api_returned', 'api_success', 0, 0)
+        if len(codes) == 1 and any(codes[0]):
+            return 'api_error', 'interface_error', *codes[0]
+        if known and not codes and returned is True:
+            return 'api_returned', 'api_success', None, None
+        return 'unknown', 'unstructured', None, None
 
     async def _reminder_tick(self):
         store = self._reminders()
@@ -1020,12 +1075,22 @@ class Main(star.Star):
         if not result.get('ok'):
             return str(result.get('error', '提醒操作未确认。'))
         rows = result.get('reminders', [result['reminder']] if 'reminder' in result else [])
-        text = '\n'.join(f"{row['id']} {row['state']}\n{row['absolute_time']} [{row['timezone']}]\n{row['content']}"
+        states = {'active': '已设置，尚未发送', 'sending': '已到点认领，正在尝试发送',
+                  'api_returned': '微信发送 API 返回成功', 'api_error': '已到点尝试，微信接口报错',
+                  'unknown': '已到点认领，发送结果未知', 'blocked': '已到点认领，来源授权或通道不可用，未调用发送',
+                  'expired': '已过期', 'draft': '草稿，尚未设置', 'applied': '草稿已应用', 'cancelled': '已取消'}
+        text = '\n'.join(f"{row['id']} {states.get(row['state'], row['state'])}\n{row['absolute_time']} [{row['timezone']}]\n{row['content']}"
                          + (' [内容预览截断，完整内容请查详情]' if row.get('content_truncated') else '') for row in rows)
+        if len(rows) == 1 and rows[0].get('dispatch'):
+            dispatch = rows[0]['dispatch']
+            if type(dispatch.get('ret')) is int and type(dispatch.get('errcode')) is int:
+                text += f"\nret={dispatch['ret']}，errcode={dispatch['errcode']}（不据此猜测原因）"
+            if dispatch.get('category') == 'timeout':
+                text += '\n发送等待超时。'
         return (result.get('message', '') + '\n' + (text or '当前来源没有提醒。')
                 + ('\n列表已截断，可用 /agent reminders <完整ID> 查详情。' if result.get('truncated') else '')
                 + ('\n原操作收据，当前状态可重新查询。' if result.get('evidence') else '')
-                + ('\n发送 API 返回不等于手机收到。' if any(row['state'] in ('sending', 'unknown', 'api_returned') for row in rows) else '')).strip()
+                + ('\n发送 API 返回不等于手机收到。' if any(row['state'] in ('sending', 'unknown', 'api_returned', 'api_error') for row in rows) else '')).strip()
     @staticmethod
     def _excerpt(text):
         text = re.sub(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----", "[密钥已隐藏]", str(text))

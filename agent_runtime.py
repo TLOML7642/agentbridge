@@ -980,6 +980,8 @@ class NativeExecutor:
         payload['root'] = str(self.root / 'native')
         payload['python'] = sys.executable
         payload['runtime_info'] = turn.get('runtime_info', {'evidence': 'runtime release not supplied'})
+        if 'created' in turn:
+            payload['accepted_at'] = turn['created']
         payload['recoveries'] = turn.get('recoveries', [])
         from agent_reads import LEGACY_SCOPE, SOURCE_FILES
         payload['read_scope'] = {'scope': LEGACY_SCOPE, 'files': sorted(SOURCE_FILES)}
@@ -994,7 +996,7 @@ class NativeExecutor:
             payload['read_scope'] = {'scope': snapshot[1]['scope'], 'files': sorted(snapshot[1]['files'])}
         if self.services is not None:
             payload['services'] = self.services.issue(turn['subject'], cancel, turn['text'],
-                                                     **({'reminder_context': turn['reminder_context']} if turn.get('reminder_context') else {}))
+                                                     reminder_context=turn.get('reminder_context'), accepted_at=turn.get('created'))
         if self.tasks is not None:
             payload['task_events'] = turn.get('task_events', [])
             if self.tasks.can_submit(turn['subject']['project']):

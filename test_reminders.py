@@ -2,6 +2,7 @@
 import asyncio
 import concurrent.futures
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -351,6 +352,7 @@ class ReminderPluginTests(unittest.TestCase):
 
     def test_send_without_worker_or_file_tasks(self):
         row = self.active()
+        self.main._send_notification.return_value = {'ret': 0, 'errcode': 0}
         self.main._control = mock.AsyncMock(side_effect=AssertionError('Mac must not be called'))
         self.tick(); self.tick()
         self.main._send_notification.assert_awaited_once()
@@ -358,6 +360,19 @@ class ReminderPluginTests(unittest.TestCase):
         self.assertEqual(self.store.request('owner', self.event.unified_msg_origin, 'get', 'reminder_get',
                                            {'reminder_id': row['id']})['reminder']['state'], 'api_returned')
         self.main._control.assert_not_awaited()
+
+    def test_structured_adapter_failure_is_redacted_not_retried(self):
+        row = self.active()
+        self.main._send_notification.return_value = {'ret': -2, 'errcode': 0, 'errmsg': 'synthetic private details'}
+        self.tick(); self.tick()
+        self.main._send_notification.assert_awaited_once()
+        result = self.store.request('owner', self.event.unified_msg_origin, 'get-error', 'reminder_get', {'reminder_id': row['id']})
+        self.assertEqual(result['reminder']['state'], 'api_error')
+        dispatch = result['reminder']['dispatch']
+        self.assertEqual((dispatch['ret'], dispatch['errcode'], dispatch['category']), (-2, 0, 'interface_error'))
+        self.assertEqual(dispatch['claimed_at'], row['due'])
+        self.assertGreaterEqual(dispatch['elapsed_ms'], 0)
+        self.assertNotIn('synthetic private details', json.dumps(result))
 
     def test_receipt_is_short_without_unrelated_delivery_warning(self):
         row = self.active()
@@ -377,6 +392,7 @@ class ReminderPluginTests(unittest.TestCase):
             self.main._send_notification.assert_awaited_once()
             result = self.store.request('owner', self.event.unified_msg_origin, uuid.uuid4().hex, 'reminder_get', {'reminder_id': row['id']})
             self.assertEqual(result['reminder']['state'], 'unknown')
+            self.assertEqual(result['reminder']['dispatch']['category'], 'timeout' if isinstance(failure, Exception) else 'unstructured')
 
     def test_revoked_source_cannot_send(self):
         self.active()

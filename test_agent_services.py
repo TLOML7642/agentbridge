@@ -174,6 +174,20 @@ class ServiceTests(unittest.TestCase):
                                     arguments={'due_at': f'2028-01-{index + 1:02d}T10:00', 'content': 'synthetic'})
                 self.assertEqual(result['state'], 'pending')
 
+    def test_received_beijing_day_bounds_relative_request_and_ambiguous_followup(self):
+        from datetime import datetime
+        accepted = datetime.fromisoformat('2028-01-01T00:01:00+08:00').timestamp()
+        cap = self.queue.issue(self.subject, self.cancel, '明天10点提醒我打卡', accepted_at=accepted)
+        fields = dict(capability=cap['capability'], tool='reminder_set')
+        with self.assertRaisesRegex(AgentError, '日期'):
+            self.admit(**fields, arguments={'due_at': '2028-01-01T10:00', 'content': 'synthetic'})
+        self.assertEqual(self.admit(**fields, arguments={'due_at': '2028-01-02T10:00', 'content': 'synthetic'})['state'], 'pending')
+        for prompt in ('这周剩的两天也设置一下吧', '周四和周五', '对，时间内容不变', '看看有没有提醒'):
+            cap = self.queue.issue(self.subject, self.cancel, prompt, accepted_at=accepted)
+            with self.subTest(prompt=prompt), self.assertRaises(AgentError):
+                self.admit(capability=cap['capability'], tool='reminder_set',
+                           arguments={'due_at': '2028-01-02T10:00', 'content': 'synthetic'})
+
     def test_issue_alone_never_sets_a_reminder_and_repeated_same_plan_is_one_request(self):
         cap = self.queue.issue(self.subject, self.cancel, '这两天也安排一下吧')
         self.assertEqual(cap['reminder_intent'], 'dialogue')
@@ -415,15 +429,20 @@ class NativeServiceTests(unittest.TestCase):
                         queue.resolve('owner', 'private', work['id'], json.dumps(value))
             poller = threading.Thread(target=poll); poller.start()
             session = uuid.uuid4().hex
+            from datetime import datetime
+            accepted = datetime.fromisoformat('2027-12-31T23:59:00+08:00').timestamp()
+            recent = []
             try:
                 for index, (text, dates) in enumerate([
                     ('2028年1月1日10点提醒我打卡', ['2028-01-01']),
-                    ('这周剩的两天也设置一下吧', ['2028-01-02', '2028-01-03']),
-                    ('对，时间内容不变', ['2028-01-02', '2028-01-03']),
+                    ('2028年1月2日和3日也设置一下吧', ['2028-01-02', '2028-01-03']),
+                    ('2028年1月2日和3日也设置一下吧', ['2028-01-02', '2028-01-03']),
                 ]):
                     subject = dict(sender='owner', channel='private', conversation=session, session=session,
                                    project='p', cwd=str(workspace), attempt=uuid.uuid4().hex)
-                    cap = queue.issue(subject, threading.Event(), text)
+                    cap = queue.issue(subject, threading.Event(), text, {'recent': recent}, accepted_at=accepted)
+                    if not recent:
+                        recent.append(subject['attempt'])
                     calls = [{'name': 'reminder_set', 'arguments': {'due_at': day + 'T10:00', 'content': 'synthetic clock-in'}} for day in dates]
                     result = self.native(root, node, packages, subject, 'reminder_set', calls[0]['arguments'],
                                          text=text, resume=index > 0, services=cap, syntheticTools=calls)
@@ -560,11 +579,18 @@ class NativeServiceTests(unittest.TestCase):
             subject['attempt'], subject['session'] = uuid.uuid4().hex, uuid.uuid4().hex
             subject['conversation'] = subject['session']
             status = self.native(root, node, packages, subject, 'runtime_status', {},
+                                 accepted_at=1830268801,
                                  runtime_info={'evidence': 'synthetic-host-snapshot', 'startup_source': {'checkout_commit': 'synthetic-live'}})
             self.assertEqual(status['startup_source']['checkout_commit'], 'synthetic-live')
             self.assertEqual(status['project'], 'agentbridge-source')
             self.assertNotIn('submit_task', status['tools'])
             self.assertNotIn('reminder_set', status['tools'])
+            self.assertEqual(status['utc'], status['now'])
+            from datetime import datetime
+            self.assertEqual(datetime.fromisoformat(status['utc'].replace('Z', '+00:00')),
+                             datetime.fromisoformat(status['beijing']))
+            self.assertEqual(status['accepted_at']['beijing_date'], '2028-01-01')
+            self.assertEqual(status['accepted_at']['beijing_weekday'], '星期六')
             self.assertEqual((work / 'README.md').read_bytes(), before)
 
     def test_native_manual_preference_draft_and_confirm_are_separate(self):

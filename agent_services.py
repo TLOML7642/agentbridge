@@ -1,5 +1,6 @@
 """Independent personal-service capability and durable server request mailbox."""
 from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -20,6 +21,35 @@ SERVICE_FIELDS = {
     'reminder_cancel': ({'reminder_id'}, set()),
 }
 REMINDER_ERRORS = frozenset(('REMINDER_INTENT_REQUIRED', 'REMINDER_RECURRING_UNSUPPORTED', 'REMINDER_FOLLOWUP_CONFLICT'))
+BEIJING = timezone(timedelta(hours=8))
+WEEKDAYS = '一二三四五六日'
+
+
+def reminder_dates(text, accepted):
+    """Only explicit calendar days in a direct follow-up; no 'remaining workdays' inference."""
+    today = datetime.fromtimestamp(accepted, BEIJING).date()
+    found = set()
+    last_day = today
+    for match in re.finditer(r'今[天晚早]|明[天晚早]|后天|(?:周|星期)[一二三四五六日天]|'
+                             r'\d{4}-\d{2}-\d{2}|(?:\d{4}年)?\d{1,2}月\d{1,2}[日号]|\d{1,2}[日号]', text):
+        value = match[0]
+        try:
+            if value[0] in '今明后':
+                day = today + timedelta(days='今明后'.index(value[0]))
+            elif value.startswith(('周', '星期')):
+                day = today + timedelta(days=WEEKDAYS.index(value[-1].replace('天', '日')) - today.weekday())
+            elif '-' in value:
+                day = date.fromisoformat(value)
+            else:
+                parts = re.fullmatch(r'(?:(\d{4})年)?(?:(\d{1,2})月)?(\d{1,2})[日号]', value)
+                # "11月12日和13日" inherits the immediately named month.
+                year, month, num = parts.groups()
+                day = date(int(year or last_day.year), int(month or last_day.month), int(num))
+                last_day = day
+            found.add(day)
+        except ValueError:
+            return set()
+    return found
 
 
 def reminder_retry(text):
@@ -35,11 +65,12 @@ def reminder_retry(text):
 
 def reminder_context(db, message, now=None):
     """Only host-owned direct user messages in this exact recent conversation."""
-    if not reminder_retry(message['text']):
-        return None
-    now = time.time() if now is None else now
+    retry = reminder_retry(message['text'])
+    now = message.get('created', time.time()) if now is None else now
     rows = db.execute('SELECT id,text,state,created FROM messages WHERE sender=? AND channel=? AND session=? AND seq<? '
                       'ORDER BY seq DESC LIMIT 6', (message['sender'], message['channel'], message['session'], message['seq'])).fetchall()
+    if not retry:
+        return {'recent': [row['id'] for row in rows if row['state'] == 'done' and 0 <= now - row['created'] <= 7200]}
     for row in rows:
         if row['state'] != 'done' or not 0 <= now - row['created'] <= 7200:
             return None
@@ -172,7 +203,7 @@ class ServiceQueue:
             finally:
                 db.close()
 
-    def issue(self, subject, cancel, direct_text='', reminder_context=None):
+    def issue(self, subject, cancel, direct_text='', reminder_context=None, accepted_at=None):
         with self.lock:
             if self.closed:
                 raise AgentError('UNAVAILABLE', '个人服务已停止')
@@ -187,6 +218,35 @@ class ServiceQueue:
             explicit, recurring = reminder_set_intent(direct_text)
             set_allowed = reminder_dialogue_allowed(direct_text)
             origin = None
+            append, dates, candidates = None, set(), []
+            if accepted_at is not None and set_allowed:
+                dates = reminder_dates(direct_text, accepted_at)
+                implicit = bool(re.fullmatch(r'[^。！？?\n]{1,100}别让我忘了[。！!]?', direct_text))
+                followup = (not explicit and not implicit and bool(re.fullmatch(
+                    r'(?:对[，,。]?\s*|那|再|还有|另外|这周|本周|剩|也|时间|内容|同样|不变|一样|设置|加上|安排|'
+                    r'的|天|两|二|三|四|五|六|七|个|一下|吧|今天|明天|后天|和|与|及|、|[年月日号周星期一二三四五六日天\d，,。！？?\s+\-])+',
+                    direct_text.strip())))
+                set_allowed = explicit or implicit
+                if followup:
+                    recent = (reminder_context or {}).get('recent', [])
+                    with self.db() as db:
+                        bound = {}
+                        for attempt in recent:
+                            for row in db.execute("SELECT result FROM service_requests WHERE sender=? AND channel=? AND conversation=? "
+                                                  "AND project=? AND attempt=? AND tool='reminder_set' AND state='resolved'",
+                                                  (subject['sender'], subject['channel'], subject['conversation'], subject['project'], attempt)):
+                                result = json.loads(row['result'])
+                                original = result.get('reminder') or {}
+                                if result.get('ok') is True and original.get('state') == 'active' and original.get('id'):
+                                    bound.setdefault(original['id'], original)
+                        candidates = list(bound.values())
+                    if len(candidates) == 1 and 1 <= len(dates) <= 7 and not re.search(r'剩|另外.{0,3}天|每|下周|下星期', direct_text):
+                        append = candidates[0]
+                        set_allowed = True
+                elif not re.search(r'今[天晚早]|明[天晚早]|后天|(?:周|星期)[一二三四五六日天]', direct_text):
+                    # A date the user supplied with an explicit zone is still
+                    # handled by the reminder store's existing offset checks.
+                    dates = set()
             if reminder_retry(direct_text):
                 set_allowed = False
                 if reminder_context is not None:
@@ -196,10 +256,12 @@ class ServiceQueue:
                     origin = reminder_context['attempt'] if set_allowed else None
             from agent_runtime import Preferences
             self.capabilities[token] = (dict(subject), cancel, time.monotonic() + 120, cancel_allowed, set_allowed,
-                                        Preferences.direct_change(direct_text), recurring, origin)
+                                        Preferences.direct_change(direct_text), recurring, origin, append, dates, accepted_at)
             return {'socket': self.socket_path, 'capability': token, 'purpose': 'personal-service',
                     'reminder_intent': 'recurring_unsupported' if recurring else 'followup_one_shot' if origin else
-                                       'direct_one_shot' if set_allowed and explicit else 'dialogue' if set_allowed else 'missing'}
+                                       'append_confirmed' if append else 'direct_one_shot' if set_allowed and explicit else
+                                       'dialogue' if set_allowed else 'missing',
+                    'reminder_reference': candidates[:2] if candidates else None}
 
     def revoke_capability(self, token):
         with self.lock:
@@ -240,6 +302,19 @@ class ServiceQueue:
                     or any(not isinstance(v, str) or len(v) > 1000 or '\0' in v for v in args.values())):
                 raise AgentError('INVALID_MESSAGE', '个人服务参数无效，不允许指定来源/接收者或执行动作')
             encoded = json.dumps(args, sort_keys=True, ensure_ascii=False)
+            if tool == 'reminder_set' and not cap[7] and cap[10] is not None and cap[9]:
+                try:
+                    due = datetime.fromisoformat(args['due_at'].replace('Z', '+00:00'))
+                    local = due if due.tzinfo is None else due.astimezone(BEIJING)
+                    if args.get('timezone', 'Asia/Shanghai') != 'Asia/Shanghai' or local.date() not in cap[9]:
+                        raise ValueError()
+                    if cap[8]:
+                        original = datetime.fromisoformat(cap[8]['absolute_time']).astimezone(BEIJING)
+                        if ('reminder_id' in args or local.time() != original.time() or local.date() == original.date()
+                                or args['content'] != cap[8]['content']):
+                            raise ValueError()
+                except ValueError:
+                    raise AgentError('REMINDER_FOLLOWUP_CONFLICT', '日期不在本轮明确范围内，或与原提醒时间/内容不一致') from None
             digest = hashlib.sha256(json.dumps([subject, tool, encoded], sort_keys=True).encode()).hexdigest()
             identifier = hashlib.sha256(json.dumps([subject['attempt'], call]).encode()).hexdigest()
             with self.db() as db:
