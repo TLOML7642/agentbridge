@@ -3,8 +3,11 @@ import asyncio
 import concurrent.futures
 from datetime import datetime, timezone
 import json
+import logging
 from pathlib import Path
 import tempfile
+import sys
+import types
 import unittest
 import uuid
 from unittest import mock
@@ -381,6 +384,40 @@ class ReminderPluginTests(unittest.TestCase):
         self.assertEqual(dispatch['claimed_at'], row['due'])
         self.assertGreaterEqual(dispatch['elapsed_ms'], 0)
         self.assertNotIn('synthetic private details', json.dumps(result))
+
+    def test_installed_stdlib_adapter_log_records_only_the_current_send(self):
+        adapter_module = 'astrbot.core.platform.sources.weixin_oc.weixin_oc_adapter'
+        logger = logging.Logger('synthetic-test', logging.WARNING)
+        channel = self.event.unified_msg_origin
+        namespace = dict(__name__=adapter_module, logger=logger)
+        program = """
+class WeixinOCAdapter:
+    async def _send_items_to_session(self, code):
+        logger.warning('weixin_oc(%s): sendmessage failed for %s: %s',
+                       'synthetic', 'test-only', f'ret={code}, errcode=0, errmsg=synthetic private details')
+"""
+        exec(compile(program, '/synthetic/weixin_oc_adapter.py', 'exec'), namespace)
+        platform = namespace['WeixinOCAdapter']()
+        platform.meta = lambda: types.SimpleNamespace(id=channel.split(':', 1)[0])
+        self.main.context.platform_manager = types.SimpleNamespace(platform_insts=[platform])
+
+        async def fail(*_):
+            await asyncio.create_task(platform._send_items_to_session(-99))
+            await platform._send_items_to_session(-2)
+            raise RuntimeError('plain segment failure')
+
+        row = self.active()
+        self.main._send_notification.side_effect = fail
+        astrbot = types.ModuleType('astrbot')
+        astrbot.logger = logger
+        with mock.patch.dict(sys.modules, {'astrbot': astrbot}):
+            self.tick(); self.tick()
+        self.main._send_notification.assert_awaited_once()
+        result = self.store.request('owner', channel, 'stdlib-log-get', 'reminder_get', {'reminder_id': row['id']})
+        self.assertEqual(result['reminder']['state'], 'api_error')
+        self.assertEqual((result['reminder']['dispatch']['ret'], result['reminder']['dispatch']['errcode']), (-2, 0))
+        self.assertNotIn('synthetic private details', json.dumps(result))
+        self.assertEqual(logger.handlers, [])
 
     def test_receipt_is_short_without_unrelated_delivery_warning(self):
         row = self.active()

@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 from contextlib import closing, contextmanager
 import json
+import logging
 import os
 from pathlib import Path
 import sqlite3
@@ -262,25 +263,41 @@ class Main(star.Star):
         platform = next((item for item in platforms if item.meta().id == channel.split(':', 1)[0]), None)
         known = platform is not None and type(platform).__module__ == adapter_module and type(platform).__name__ == 'WeixinOCAdapter'
         codes = []
-        logger = sink = None
+        release_sink = None
         if known:
             try:
                 from astrbot import logger
                 task = asyncio.current_task()
                 thread = threading.get_ident()
 
-                def exact_record(record):
-                    return (threading.get_ident() == thread and record['name'] == adapter_module
-                            and record['function'] == '_send_items_to_session'
-                            and asyncio.current_task() is task)
+                def this_send():
+                    return threading.get_ident() == thread and asyncio.current_task() is task
 
                 def capture(message):
                     parsed = re.fullmatch(r'weixin_oc\([^\n]*\): sendmessage failed for [^\n]*: ret=(-?\d{1,10}), '
-                                          r'errcode=(-?\d{1,10}), errmsg=[\s\S]*', message.record['message'])
+                                          r'errcode=(-?\d{1,10}), errmsg=[\s\S]*', message)
                     if parsed:
                         codes.append(tuple(map(int, parsed.groups())))
 
-                sink = logger.add(capture, filter=exact_record, level='WARNING', format='', enqueue=False)
+                if isinstance(logger, logging.Logger):
+                    code = getattr(platform._send_items_to_session, '__code__', None)
+                    if code is not None:
+                        class Evidence(logging.Handler):
+                            def emit(self, record):
+                                if (record.pathname == code.co_filename and record.funcName == code.co_name and this_send()):
+                                    capture(record.getMessage())
+
+                        sink = Evidence(logging.WARNING)
+                        logger.addHandler(sink)
+                        release_sink = lambda: logger.removeHandler(sink)
+                else:
+                    def exact_record(record):
+                        return (record['name'] == adapter_module and record['function'] == '_send_items_to_session'
+                                and this_send())
+
+                    sink = logger.add(lambda event: capture(event.record['message']), filter=exact_record,
+                                      level='WARNING', format='', enqueue=False)
+                    release_sink = lambda: logger.remove(sink)
             except (ImportError, AttributeError, TypeError, ValueError):
                 pass
         try:
@@ -290,8 +307,8 @@ class Main(star.Star):
         except Exception:
             returned = None
         finally:
-            if sink is not None:
-                logger.remove(sink)
+            if release_sink is not None:
+                release_sink()
         if isinstance(returned, dict):
             ret, errcode = returned.get('ret'), returned.get('errcode')
             if all(type(value) is int and -(2 ** 31) <= value < 2 ** 31 for value in (ret, errcode)):
