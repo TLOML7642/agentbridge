@@ -38,6 +38,8 @@ CONTROL_FIELDS = {
     'agent.personality.set': {'value', 'memory_id', 'delivery_id'},
     'agent.personality.forget': {'memory_id', 'delivery_id'},
     'agent.service.requests': set(), 'agent.service.resolve': {'request_id', 'result'},
+    'agent.workfiles.preview': {'operation_id'}, 'agent.workfiles.shown': {'operation_id', 'proof'},
+    'agent.workfiles.confirm': {'operation_id', 'proof'}, 'agent.workfiles.status': {'operation_id'},
 }
 MAC_CONTROLS = frozenset(('agent.tasks', 'agent.task.cancel', 'agent.approvals',
                           'agent.approve', 'agent.deny', 'agent.events', 'agent.computer.permissions',
@@ -46,7 +48,8 @@ MAC_CONTROLS = frozenset(('agent.tasks', 'agent.task.cancel', 'agent.approvals',
 
 class App:
     def __init__(self, root, secret, senders, channels, services=False, runner=None,
-                 executor_url=None, executor_secret=None, task_projects=(), allow_personality=False, computer_enabled=False):
+                 executor_url=None, executor_secret=None, task_projects=(), allow_personality=False, computer_enabled=False,
+                 workfiles_root=None):
         required(secret, 512)
         if not senders or not channels or any(not isinstance(v, str) or not v.strip() for v in (*senders, *channels)):
             raise AgentError('AUTH_FAIL', '服务器助手须显式配置发送者和会话允许列表')
@@ -81,8 +84,15 @@ class App:
             self.executor = Executor(self.root / 'tools', executor_url, executor_secret, self.projects, task_projects,
                                      computer_enabled=computer_enabled)
         self.agent = None
-        queue = ServiceQueue(self.root / 'agent/services', profile=self.profile_intent) if services else None
+        self.workfiles = None
+        queue = None
         try:
+            if workfiles_root is not None:
+                if not services or len(self.senders) != 1 or len(self.channels) != 1:
+                    raise AgentError('INVALID_CONFIG', '文件区只支持启用个人服务的单一授权私聊')
+                from agent_workfiles import Workfiles
+                self.workfiles = Workfiles(workfiles_root)
+            queue = ServiceQueue(self.root / 'agent/services', profile=self.profile_intent, workfiles=self.workfiles) if services else None
             if runner is None:
                 # Definitions only. Never construct worker.App, Scheduler or its
                 # config/preset setup; use the already-verified owned supervisor.
@@ -108,6 +118,8 @@ class App:
                 queue.close()
             if self.executor:
                 self.executor.close()
+            if self.workfiles:
+                self.workfiles.close()
             raise
 
     def runtime_info(self):
@@ -180,6 +192,17 @@ class App:
             return self.projects.listing(sender, channel)
         if op == 'agent.use':
             return self.projects.use(sender, channel, payload.get('project', ''), payload.get('delivery_id', ''))
+        if op.startswith('agent.workfiles.'):
+            if self.workfiles is None:
+                raise AgentError('SERVICE_DISABLED', '服务器文件区未启用')
+            from agent_workfiles import WorkfileError
+            project = self.projects.current(sender, channel)
+            subject = dict(sender=sender, channel=channel, project=project,
+                           conversation=self.agent.current_conversation(sender, channel, project))
+            try:
+                return self.workfiles.control(subject, op.rsplit('.', 1)[1], payload.get('operation_id', ''), payload.get('proof', ''))
+            except WorkfileError as exc:
+                raise AgentError('INVALID_MESSAGE', str(exc)) from None
         if op.startswith('agent.service.'):
             if self.agent.services is None:
                 raise AgentError('SERVICE_DISABLED', '个人服务未启用')
@@ -199,6 +222,8 @@ class App:
             self.agent.close()
             if self.executor:
                 self.executor.close()
+            if self.workfiles:
+                self.workfiles.close()
             self.closed = True
 
 
@@ -304,6 +329,12 @@ def main():
         raise SystemExit('assistant requires verified Linux/non-root/cgroup runtime and explicit private credentials') from None
     senders = {v.strip() for v in os.environ.get('AGENTBRIDGE_ALLOWED_SENDERS', '').split(',') if v.strip()}
     channels = {v.strip() for v in os.environ.get('AGENTBRIDGE_AGENT_CHANNELS', '').split(',') if v.strip()}
+    workfiles_root = None
+    if os.environ.get('AGENTBRIDGE_WORKFILES', '0') == '1':
+        workfiles_root = '/opt/agentbridge/workfiles'
+        mountpoints = {line.split()[4] for line in Path('/proc/self/mountinfo').read_text().splitlines()}
+        if workfiles_root not in mountpoints:
+            raise SystemExit('workfiles requires a dedicated persistent mount')
     app = App(os.environ['AGENTBRIDGE_ASSISTANT_ROOT'], secret, senders, channels,
               services=os.environ.get('AGENTBRIDGE_PERSONAL_SERVICES', '0') == '1',
               executor_url=os.environ.get('AGENTBRIDGE_EXECUTOR_URL'),
@@ -311,7 +342,7 @@ def main():
                                if os.environ.get('AGENTBRIDGE_EXECUTOR_URL') else None),
               task_projects={v for v in os.environ.get('AGENTBRIDGE_AGENT_TASK_PROJECTS', '').split(',') if v},
               allow_personality=os.environ.get('AGENTBRIDGE_PERSONALITY_GROWTH', '0') == '1',
-              computer_enabled=os.environ.get('AGENTBRIDGE_COMPUTER_ASSISTANT', '0') == '1')
+              computer_enabled=os.environ.get('AGENTBRIDGE_COMPUTER_ASSISTANT', '0') == '1', workfiles_root=workfiles_root)
     server = None
 
     def stop(*_):

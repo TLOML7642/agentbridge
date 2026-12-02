@@ -224,3 +224,18 @@ python3 -B /probe/tools/check_server_runtime.py \
    Mac 真离线三十分钟和原手机验收。推送不授权部署，旧数据库不能覆盖新真源。
 
 受理、模型回合完成、目标 verified、发送 API 返回及手机实际收到仍分别记账。
+## 独立服务器文本区（默认关闭）
+
+只有在独立上线审批完成后，才给 assistant 容器挂载专用持久卷到
+`/opt/agentbridge/workfiles`。卷根须由运行 UID 1000 所有，权限 0700，不与
+AstrBot、Mac、源码快照或其他写入进程共享。assistant 和原微信插件分别开启
+`AGENTBRIDGE_WORKFILES=1`；沿用原单一授权私聊与个人服务。缺卷、权限不符或多来源时不启用。
+
+用自然语言明确指定单个文件名，例如「把这份摘要保存为 notes.md」或「更新 notes.md：……」。
+仅支持 UTF-8 `.md`、`.txt`，单份 64 KiB，活动文件与旧版共 1,000 份、20 MiB。
+更新须在四分钟内、完整预览发送后由用户单独确认；完整预览超出单条 2,400 字节则拒绝。
+可用 `/agent workfiles status <ID>` 只读对账或 `/agent workfiles preview <ID>` 主动查看待审预览。
+没有删除、自动恢复或覆盖创建入口；重启只对账，不重放。
+
+发布前停稳并校验卷和 SQLite 的私有一致性备份。回退只关开关或回退兼容代码，
+保留卷内文件、旧版和操作记录，不恢复旧 SQLite、不删除中断暂存。

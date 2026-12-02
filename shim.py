@@ -181,8 +181,11 @@ CONTROL_FIELDS = {
     "agent.approvals": {"approval_id"}, "agent.approve": {"approval_id", "delivery_id"},
     "agent.deny": {"approval_id", "delivery_id"}, "agent.events": {"after"},
     "agent.service.requests": set(), "agent.service.resolve": {"request_id", "result"},
+    "agent.workfiles.preview": {"operation_id"}, "agent.workfiles.shown": {"operation_id", "proof"},
+    "agent.workfiles.confirm": {"operation_id", "proof"}, "agent.workfiles.status": {"operation_id"},
 }
-QUERY_OPS = frozenset(("status", "project.list", "diag", "jobs", "pending", "status.batch", "agent.status", "agent.lookup", "agent.memory", "agent.persona", "agent.personality", "agent.tasks", "agent.approvals", "agent.events", "agent.service.requests"))
+QUERY_OPS = frozenset(("status", "project.list", "diag", "jobs", "pending", "status.batch", "agent.status", "agent.lookup", "agent.memory", "agent.persona", "agent.personality", "agent.tasks", "agent.approvals", "agent.events", "agent.service.requests",
+                       "agent.workfiles.preview", "agent.workfiles.status"))
 _HEALTH_LOCK = threading.Lock()
 _LAST_WORKER_HEALTH = None
 

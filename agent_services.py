@@ -155,7 +155,7 @@ def reminder_dialogue_allowed(text):
 
 
 class ServiceQueue:
-    def __init__(self, root, clock=time.time, profile=None):
+    def __init__(self, root, clock=time.time, profile=None, workfiles=None):
         self.root, self.clock = Path(root), clock
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.root.chmod(0o700)
@@ -166,6 +166,7 @@ class ServiceQueue:
         self.lock, self.capabilities = threading.RLock(), {}
         self.closed = False
         self.profile = profile
+        self.workfiles = workfiles
         with self.db() as db:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS service_requests(
@@ -187,10 +188,14 @@ class ServiceQueue:
             def handle(self):
                 self.connection.settimeout(5)
                 try:
-                    data = self.rfile.readline(16385)
-                    if len(data) > 16384 or not data.endswith(b'\n'):
+                    limit = 400000 if owner.workfiles is not None else 16384
+                    data = self.rfile.readline(limit + 1)
+                    if len(data) > limit or not data.endswith(b'\n'):
                         raise ValueError('invalid service frame')
-                    result = owner.rpc(json.loads(data))
+                    payload = json.loads(data)
+                    if len(data) > 16384 and payload.get('op') != 'workfiles':
+                        raise ValueError('invalid service frame')
+                    result = owner.rpc(payload)
                 except AgentError as error:
                     result = {'ok': False, 'code': error.code if error.code in REMINDER_ERRORS else 'SERVICE_DENIED'}
                 except Exception:
@@ -270,13 +275,18 @@ class ServiceQueue:
                     recurring = reminder_context.get('recurring') is True
                     origin = reminder_context['attempt'] if set_allowed else None
             from agent_runtime import Preferences
+            file_intent = None
+            if self.workfiles is not None:
+                from agent_workfiles import write_intent
+                file_intent = write_intent(direct_text)
             self.capabilities[token] = (dict(subject), cancel, time.monotonic() + 120, cancel_allowed, set_allowed,
-                                        Preferences.direct_change(direct_text), recurring, origin, append, dates, accepted_at)
+                                        Preferences.direct_change(direct_text), recurring, origin, append, dates, accepted_at,
+                                        file_intent)
             return {'socket': self.socket_path, 'capability': token, 'purpose': 'personal-service',
                     'reminder_intent': 'recurring_unsupported' if recurring else 'followup_one_shot' if origin else
                                        'append_confirmed' if append else 'direct_one_shot' if set_allowed and explicit else
                                        'dialogue' if set_allowed else 'missing',
-                    'reminder_reference': candidates[:2] if candidates else None}
+                    'reminder_reference': candidates[:2] if candidates else None, 'workfiles': self.workfiles is not None}
 
     def revoke_capability(self, token):
         with self.lock:
@@ -291,6 +301,18 @@ class ServiceQueue:
             if not cap or self.closed or cap[1].is_set() or time.monotonic() >= cap[2]:
                 raise AgentError('AUTH_FAIL', '个人服务 capability 已撤销或用途不匹配')
             subject = cap[0]
+            if payload.get('op') == 'workfiles' and set(payload) == {'op', 'capability', 'call_id', 'tool', 'arguments'}:
+                if self.workfiles is None:
+                    raise AgentError('AUTH_FAIL', '服务器文件区未启用')
+                from agent_workfiles import WorkfileError
+                required(payload['call_id'], 128)
+                try:
+                    result = self.workfiles.tool(subject, payload['tool'], payload['arguments'], cap[11])
+                except WorkfileError as exc:
+                    result = {'ok': False, 'error': str(exc)}
+                except (OSError, sqlite3.Error, UnicodeError):
+                    result = {'ok': False, 'state': 'unknown', 'error': '文件操作未能核实，不自动重试。'}
+                return {'ok': True, 'result': result}
             if payload.get('op') == 'profile' and set(payload) == {'op', 'capability', 'call_id', 'tool', 'arguments'}:
                 if self.profile is None:
                     raise AgentError('SERVICE_DISABLED', '显式偏好工具尚未启用')
