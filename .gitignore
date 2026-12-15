@@ -66,4 +66,6 @@
 !/LICENSE
 !/CHANGELOG.md
 !/SECURITY.md
-!/AGENTS.md
+# Workstation-specific instructions do not belong in the source repository.
+/AGENTS.md
+/AGENTS.override.md

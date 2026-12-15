@@ -10,7 +10,8 @@ import threading
 import uuid
 from unittest import mock
 
-from agent_reads import LEGACY_SCOPE, PROJECT_SCOPE, SOURCE_FILES, SOURCE_SCOPES, query
+from agent_reads import (LEGACY_PROJECT_SCOPE, LEGACY_SCOPE, PROJECT_SCOPE,
+                         SOURCE_FILES, SOURCE_SCOPE, SOURCE_SCOPES, query)
 from agent_runtime import AgentError
 from assistant_projects import Projects
 from tools.source_snapshot import export
@@ -55,13 +56,30 @@ class SnapshotTests(unittest.TestCase):
             self.materialize(LEGACY_SCOPE, legacy)
             manifest = self.projects.snapshot('source')[1]
             self.assertEqual(manifest['scope'], LEGACY_SCOPE)
-            self.assertEqual(set(manifest['files']), SOURCE_FILES)
+            self.assertEqual(set(manifest['files']), SOURCE_FILES | {'AGENTS.md'})
+            self.assertEqual(len(manifest['files']), 19)
         self.assertIsNone(self.projects.snapshot('other'))
+
+    def test_legacy_project_archive_does_not_authorize_new_snapshot_rules(self):
+        old = self.materialize(LEGACY_PROJECT_SCOPE)
+        self.assertEqual(len(self.projects.snapshot('source')[1]['files']), 27)
+        self.assertIn('AGENTS.md', self.read('read_text_range', 'AGENTS.md', LEGACY_PROJECT_SCOPE)['text'])
+        self.write_manifest({**old, 'scope': PROJECT_SCOPE})
+        with self.assertRaises(AgentError):
+            self.projects.snapshot('source')
+        for scope in (SOURCE_SCOPE, PROJECT_SCOPE):
+            with self.assertRaises(ValueError):
+                self.read('read_text_range', 'AGENTS.md', scope)
+        (self.source / 'AGENTS.md').write_text('tampered')
+        self.write_manifest(old)
+        with self.assertRaises(AgentError):
+            self.projects.snapshot('source')
 
     def test_new_scope_unifies_listing_search_and_versioned_reads(self):
         self.materialize()
         manifest = self.projects.snapshot('source')[1]
-        self.assertEqual(len(manifest['files']), 27)
+        self.assertEqual(len(manifest['files']), 26)
+        self.assertNotIn('AGENTS.md', manifest['files'])
         listed = self.read('list_files')
         self.assertIn('ROADMAP.md', [row['name'] for row in listed])
         result = self.read('search_text', literal='needle', max_matches=50)
@@ -116,7 +134,7 @@ class SnapshotTests(unittest.TestCase):
         with self.assertRaises(OSError):
             self.read('read_text_range', 'tools/source_snapshot.py')
 
-    def test_export_default_old_and_optional_new_scope(self):
+    def test_export_excludes_local_rules_even_from_old_commits(self):
         repo = self.root / 'repo'
         repo.mkdir()
         for name in SOURCE_SCOPES[PROJECT_SCOPE]:
@@ -129,10 +147,11 @@ class SnapshotTests(unittest.TestCase):
         git('add', '.')
         git('-c', 'user.name=Synthetic', '-c', 'user.email=synthetic@example.invalid', 'commit', '-m', 'fixture')
         commit = git('rev-parse', 'HEAD')
-        for scope in (LEGACY_SCOPE, PROJECT_SCOPE):
+        for scope in (SOURCE_SCOPE, PROJECT_SCOPE):
             destination = self.root / scope
-            result = export(repo, commit, destination, **({} if scope == LEGACY_SCOPE else {'scope': scope}))
+            result = export(repo, commit, destination, **({} if scope == SOURCE_SCOPE else {'scope': scope}))
             self.assertEqual(set(result['files']), SOURCE_SCOPES[scope])
+            self.assertNotIn('AGENTS.md', result['files'])
             self.assertEqual(result['scope'], scope)
             self.assertEqual(result['commit'], commit)
             for name, digest in result['files'].items():
@@ -140,8 +159,18 @@ class SnapshotTests(unittest.TestCase):
             # Return fixture ownership for TemporaryDirectory cleanup only.
             for base, dirs, _files in os.walk(destination):
                 Path(base).chmod(0o700)
-        with self.assertRaises(ValueError):
-            export(repo, commit, self.root / 'unknown', scope='unknown')
+        (repo / 'AGENTS.md').write_text('historical rules')
+        git('add', 'AGENTS.md')
+        git('-c', 'user.name=Synthetic', '-c', 'user.email=synthetic@example.invalid', 'commit', '-m', 'old rules')
+        old = git('rev-parse', 'HEAD')
+        destination = self.root / 'from-old'
+        self.assertNotIn('AGENTS.md', export(repo, old, destination)['files'])
+        self.assertFalse((destination / 'AGENTS.md').exists())
+        for base, _, _ in os.walk(destination):
+            Path(base).chmod(0o700)
+        for scope in ('unknown', LEGACY_SCOPE, LEGACY_PROJECT_SCOPE):
+            with self.assertRaises(ValueError):
+                export(repo, old, self.root / scope, scope=scope)
 
     def test_running_version_is_frozen_at_boot_and_unknown_is_explicit(self):
         from assistant import App

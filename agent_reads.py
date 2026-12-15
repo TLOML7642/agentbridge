@@ -14,16 +14,26 @@ DENIED = re.compile(r'(?:^|/)(?:\.ssh|\.aws|\.codex|\.deepseek-harness|\.git|nod
 # The first real-project pilot has runtime data beside its source. Never infer
 # approval from an extension, a model-supplied path, or the project's .gitignore.
 SOURCE_PROJECT = os.path.join(os.path.expanduser('~'), 'agentbridge')
-SOURCE_FILES = frozenset(('README.md', 'CHANGELOG.md', 'AGENTS.md', 'SECURITY.md', 'LICENSE',
+SOURCE_FILES = frozenset(('README.md', 'CHANGELOG.md', 'SECURITY.md', 'LICENSE',
                           'worker.py', 'shim.py', 'agent_runtime.py', 'agent_driver.mjs',
                           'agent_reads.py', 'agent_approvals.py', 'agent_tasks.py', 'agent_actions.py',
                           'agent_task_driver.mjs', 'agent_task_executor.py', 'agent_rpc.mjs',
                           'agent_persona.mjs', 'native_boundary.mjs', 'server/plugins/agentbridge_mac/main.py'))
-LEGACY_SCOPE = 'agentbridge-source-v1'
-PROJECT_SCOPE = 'agentbridge-project-v2'
-SOURCE_SCOPES = {LEGACY_SCOPE: SOURCE_FILES, PROJECT_SCOPE: SOURCE_FILES | frozenset((
+SOURCE_SCOPE = 'agentbridge-source-v3'
+PROJECT_SCOPE = 'agentbridge-project-v4'
+PROJECT_FILES = SOURCE_FILES | frozenset((
     'ROADMAP.md', 'assistant.py', 'assistant_projects.py', 'assistant_executor.py', 'agent_services.py',
-    'tools/source_snapshot.py', 'server/assistant/README.md', 'server/assistant/TRIAL-READINESS.md'))}
+    'tools/source_snapshot.py', 'server/assistant/README.md', 'server/assistant/TRIAL-READINESS.md'))
+
+# Old manifests require an exact file set. Only archived snapshots may use it.
+LEGACY_SCOPE = 'agentbridge-source-v1'
+LEGACY_PROJECT_SCOPE = 'agentbridge-project-v2'
+SOURCE_SCOPES = {
+    LEGACY_SCOPE: SOURCE_FILES | {'AGENTS.md'},
+    LEGACY_PROJECT_SCOPE: PROJECT_FILES | {'AGENTS.md'},
+    SOURCE_SCOPE: SOURCE_FILES,
+    PROJECT_SCOPE: PROJECT_FILES,
+}
 PAGE_BYTES = 16384
 FILE_BYTES = 1048576
 

@@ -10,20 +10,22 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from agent_reads import LEGACY_SCOPE, SOURCE_SCOPES
+from agent_reads import PROJECT_SCOPE, SOURCE_SCOPE, SOURCE_SCOPES
+
+EXPORT_SCOPES = (SOURCE_SCOPE, PROJECT_SCOPE)
 
 
-def export(repo, commit, destination, scope=LEGACY_SCOPE):
+def export(repo, commit, destination, scope=SOURCE_SCOPE):
     if not re.fullmatch('[0-9a-f]{40}', commit):
         raise ValueError('full independently verified GitHub commit required')
-    if scope not in SOURCE_SCOPES:
-        raise ValueError('unknown source scope')
+    if scope not in EXPORT_SCOPES:
+        raise ValueError('unsupported export scope')
     destination = Path(destination)
     destination.mkdir(mode=0o700, parents=True, exist_ok=False)
     hashes = {}
     for name in sorted(SOURCE_SCOPES[scope]):
-        mode = subprocess.check_output(['git', 'ls-tree', commit, '--', name], cwd=repo).decode().split()[0]
-        if mode != '100644':
+        entry = subprocess.check_output(['git', 'ls-tree', commit, '--', name], cwd=repo)
+        if not entry.startswith(b'100644 blob '):
             raise ValueError('reviewed source must be a regular Git blob')
         data = subprocess.check_output(['git', 'show', commit + ':' + name], cwd=repo)
         if len(data) > 1048576 or b'\0' in data:
@@ -50,7 +52,7 @@ if __name__ == '__main__':
     parser.add_argument('--repo', type=Path, required=True)
     parser.add_argument('--verified-commit', required=True)
     parser.add_argument('--destination', type=Path, required=True)
-    parser.add_argument('--scope', choices=sorted(SOURCE_SCOPES), default=LEGACY_SCOPE)
+    parser.add_argument('--scope', choices=EXPORT_SCOPES, default=SOURCE_SCOPE)
     args = parser.parse_args()
     result = export(args.repo, args.verified_commit, args.destination, args.scope)
     print(json.dumps({'commit': result['commit'], 'files': len(result['files']), 'runtime_or_mac_state': False}))

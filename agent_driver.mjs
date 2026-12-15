@@ -153,7 +153,7 @@ async function main() {
       + '每个文件独立版本，不承诺多文件原子快照；用read_text_range取得该文件版本后，再持版本跳读命中附近，变化则重读。'
       + '运行状态只从runtime_status宿主快照得知；startup_source和current_source不是服务器部署观察或手机实收证明。' });
   ctx.systemPrompt.section({ name: 'bridge:source-map', order: 13.8,
-    text: request.read_mode === 'snapshot' && request.read_scope?.scope === 'agentbridge-project-v2'
+    text: request.read_mode === 'snapshot' && ['agentbridge-project-v2', 'agentbridge-project-v4'].includes(request.read_scope?.scope)
       ? 'AgentBridge源码导航，仅为定位线索，不能代替实际搜索/读取：普通微信入口在server/plugins/agentbridge_mac/main.py的agent_message；'
         + '固定服务器聊天转发先在shim.py搜索_agent_target和_accept_agent，再看入口直接调用。assistant.py是接收端，不等于转发入口。'
         + '先核对这些窄线索，不全库反复搜索assistant/chat；版本中不存在时说明未定位，不编造行号。' : '' });

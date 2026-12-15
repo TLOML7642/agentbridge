@@ -989,8 +989,8 @@ class NativeExecutor:
         if 'created' in turn:
             payload['accepted_at'] = turn['created']
         payload['recoveries'] = turn.get('recoveries', [])
-        from agent_reads import LEGACY_SCOPE, SOURCE_FILES
-        payload['read_scope'] = {'scope': LEGACY_SCOPE, 'files': sorted(SOURCE_FILES)}
+        from agent_reads import SOURCE_SCOPE, SOURCE_FILES
+        payload['read_scope'] = {'scope': SOURCE_SCOPE, 'files': sorted(SOURCE_FILES)}
         if not self.file_reads:
             payload['read_mode'] = 'none'
         if self.remote is not None and self.remote.projects.target(turn['subject']['project']) == 'mac':

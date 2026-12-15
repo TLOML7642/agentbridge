@@ -42,15 +42,16 @@ class ReadTests(unittest.TestCase):
         with mock.patch('agent_reads.SOURCE_PROJECT', str(self.workspace)):
             return self.query(value, 'search_text', literal='needle', **kwargs)
 
-    def test_literal_project_search_only_reviews_19_paths(self):
+    def test_literal_project_search_only_reviews_18_paths(self):
         (self.workspace / 'README.md').write_text('no\nneedle.*literal\r\n尾needle\r')
         (self.workspace / 'worker.py').write_text('needle in source\n')
         (self.workspace / 'unreviewed.py').write_text('needle-private-content')
+        (self.workspace / 'AGENTS.md').write_text('needle-private-content')
         result = self.search()
         self.assertEqual([(row['file'], row['line']) for row in result['matches']],
                          [('README.md', 2), ('README.md', 3), ('worker.py', 1)])
         self.assertFalse(result['truncated'])
-        self.assertEqual(len(result['files']), 19)
+        self.assertEqual(len(result['files']), 18)
         self.assertNotIn('needle-private-content', json.dumps(result))
         with mock.patch('agent_reads.SOURCE_PROJECT', str(self.workspace)):
             literal = self.query('README.md', 'search_text', literal='needle.*literal')
@@ -249,13 +250,15 @@ class ReadTests(unittest.TestCase):
         server.mkdir(parents=True)
         (server / 'main.py').write_text('# synthetic code')
         (server / 'config.yaml').write_text('synthetic private marker')
-        for name in ('runtime.yaml', 'chat.jsonl', 'raw.log', 'agentbridge.db', 'unreviewed.py'):
+        for name in ('runtime.yaml', 'chat.jsonl', 'raw.log', 'agentbridge.db', 'unreviewed.py',
+                     'AGENTS.md', 'AGENTS.override.md'):
             (self.workspace / name).write_text('synthetic private marker')
         with mock.patch('agent_reads.SOURCE_PROJECT', str(self.workspace)):
             self.assertEqual([row['name'] for row in self.query('.', 'list_files')], ['README.md', 'server'])
             self.assertEqual(self.query('README.md', 'read_text_range')['text'], 'synthetic source\n')
             self.assertEqual(self.query('server/plugins/agentbridge_mac/main.py')['text'], '# synthetic code')
             for name in ('hello.txt', 'runtime.yaml', 'chat.jsonl', 'raw.log', 'agentbridge.db', 'unreviewed.py',
+                         'AGENTS.md', 'AGENTS.override.md',
                          'server/plugins/agentbridge_mac/config.yaml', '/etc/hosts'):
                 for operation in ('read_text', 'read_text_range'):
                     with self.subTest(name=name, operation=operation), self.assertRaises(ValueError):

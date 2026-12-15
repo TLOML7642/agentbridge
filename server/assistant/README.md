@@ -85,7 +85,9 @@ Mac持久executor-only。认证健康、服务器路由和个人服务已通过�
 
 `tools/migrate_assistant.py`只接受已退出的旧写者PID，并取得既有写者锁、核对无在途执行，制作新私有目录的SQLite backup/原生会话/收据/偏好副本。导入只写全新演练目录，旧审批归档但不带有效授权，未知服务请求不重放；不切路由、不覆盖生产源、不操作服务器提醒调度器。
 
-A2的`tools/source_snapshot.py`只导出经独立GitHub核对的固定提交，默认`--scope agentbridge-source-v1`原19路径；显式`--scope agentbridge-project-v2`补充ROADMAP、assistant主机/项目/执行接口、个人服务、导出工具和服务器交付文档，共27路径。Mac实时读取不变。清单包括scope、版本、时间和逐文件哈希，缺scope旧清单按v1，未知scope/格式拒绝。只发布审核源码，不含配置、聊天、数据库或日志。模型无范围/根目录/执行端参数。
+`tools/source_snapshot.py` 只用于经独立 GitHub 核对的固定提交。默认 `--scope agentbridge-source-v3` 导出 18 个路径，显式 `--scope agentbridge-project-v4` 导出 26 个路径，增加 ROADMAP、assistant 主机/项目/执行接口、个人服务、导出工具和服务器交付文档。新快照和新版 Mac 实时源码清单均排除本地协作指令，即使导出旧提交也不包含该文件。
+
+历史 `agentbridge-source-v1`（19 个路径，含缺省 scope 的旧清单）和 `agentbridge-project-v2`（27 个路径）仅支持读取和验证，不能用于新导出。所有版本都严格匹配路径集合和文件哈希，拒绝缺件、额外文件及未知范围。先验证新版读取端与回退版本兼容，再单独切换快照；不要将新版清单交给只识别 v1/v2 的服务。
 
 构建时通过`--build-arg SOURCE_VERSION=<完整40位Git提交>`固定运行源码版本，`runtime_status.running_source_version`缺失或非法时为null并标明未知，不从README推断。此值是构建元数据，不是独立部署观察；源码快照版本、进程事实、Mac未探测状态及独立验收分别返回。扩展快照前先生成并保留可读v1/v2的固定回退镜像，旧3834135不可配v2；回退只换兼容代码，保留最新状态。f02fd75及v2已按上述授权试部署，bf413cf为本轮已验证兼容回退。
 
